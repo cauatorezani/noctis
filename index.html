@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="pt-BR" class="no-js">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#060b16" />
+    <meta
+      name="description"
+      content="NOCTIS — Santuário Noturno Bioluminescente. Uma jornada imersiva em WebGL2 entre cordilheiras lunares, rios de luz viva e espelhos estrelares."
+    />
+    <title>NOCTIS — Santuário Noturno Bioluminescente</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@300;400;500;600&display=swap"
+      rel="stylesheet"
+    />
+
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <!-- Canvas 1: Cena WebGL2 Principal -->
+    <canvas id="canvas" aria-hidden="true"></canvas>
+
+    <!-- Scroll Virtual & 7 Capítulos Editoriais (2315vh) -->
+    <div id="pages-container">
+      <main id="home-page" class="page">
+        <!-- 1. HERO (200vh: 100vh content + 100vh padding-bottom) -->
+        <section id="home-hero" class="section" aria-label="Noctis">
+          <div class="section__content">
+            <h1 class="title">NOCTIS</h1>
+            <div class="scroll-cue" aria-hidden="true">
+              <span class="scroll-cue__axis scroll-cue__axis--top"></span>
+              <div class="scroll-cue__diamond">
+                <svg viewBox="0 0 28 28">
+                  <path
+                    class="scroll-cue__star"
+                    d="M14 6.5Q14 13.2 20.5 14Q14 14.8 14 21.5Q14 14.8 7.5 14Q14 13.2 14 6.5Z"
+                    fill="currentColor"
+                  />
+                  <path
+                    class="scroll-cue__chevron"
+                    d="M10.5 13.5L14 17L17.5 13.5"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </div>
+              <span class="scroll-cue__axis scroll-cue__axis--bottom"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. EVERBLADE / UMA RAIZ (720vh: 100vh content + 620vh padding-bottom) -->
+        <section id="home-everblade" class="section" aria-label="Uma Raiz">
+          <div class="section__content">
+            <div class="title-wrapper">
+              <div id="home-everblade__logo" aria-hidden="true">
+                <div>
+                  <!-- Canvas 4: Geometria Diamante Everblade -->
+                  <canvas id="home-everblade__logo-canvas"></canvas>
+                </div>
+              </div>
+
+              <h2 class="title">
+                <span><span>Uma</span></span>
+                <span><span>Raiz</span></span>
+              </h2>
+
+              <div class="subtitle">
+                <span>Pulso.</span>
+                <span>Luz.</span>
+                <span>Fluxo.</span>
+              </div>
+            </div>
+
+            <p class="description">
+              No silêncio da cordilheira adormecida, rios de energia bioluminescente despertam sob as raízes ancestrais.
+            </p>
+          </div>
+        </section>
+
+        <!-- 3. EVERNET / ONDE A NOITE FLUORESCE (175vh: 100vh content + 75vh padding-bottom) -->
+        <section id="home-evernet" class="section" aria-label="Onde a Noite Fluoresce">
+          <div class="section__content">
+            <div id="home-evernet__logo" aria-hidden="true">
+              <svg viewBox="0 0 120 120" aria-hidden="true">
+                <path
+                  d="M60 14L106 60L60 106L14 60Z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1"
+                  stroke-opacity="0.45"
+                />
+                <circle cx="60" cy="60" r="14" fill="none" stroke="#8be9fd" stroke-width="1.1" />
+              </svg>
+              <!-- Canvas 5: Geometria Diamante Triplo Evernet -->
+              <canvas id="home-evernet__logo-canvas"></canvas>
+            </div>
+
+            <div class="title-wrapper">
+              <h2 class="title"><span>Onde a Noite</span></h2>
+              <div class="subtitle"><span>Fluoresce</span></div>
+            </div>
+
+            <p class="description">
+              Correntes subterrâneas atravessam o cânion escuro em perfeita harmonia orgânica e luminosa.
+            </p>
+          </div>
+        </section>
+
+        <!-- 4. EVERYONE / FEITO PARA A ETERNIDADE (500vh: 100vh content + 400vh padding-bottom) -->
+        <section id="home-everyone" class="section" aria-label="Feito para a Eternidade">
+          <div class="section__content">
+            <div class="kicker">
+              <span>Feito</span>
+              <span>para</span>
+              <span>a</span>
+              <span>Eternidade</span>
+            </div>
+
+            <article id="home-everyone__lps" class="everyone-item">
+              <div class="icon-wrapper" aria-hidden="true">
+                <svg viewBox="0 0 64 64">
+                  <path
+                    d="M32 10v24M32 34l-12 14M32 34l12 14M32 24l-9 8M32 24l9 8"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+              <div class="title-wrapper">
+                <h3 class="title">Raízes</h3>
+              </div>
+              <p class="subtitle">
+                Redes miceliais profundas que canalizam a luminescência primordial pelas encostas rochosas.
+              </p>
+            </article>
+
+            <article id="home-everyone__borrowers" class="everyone-item">
+              <div class="icon-wrapper" aria-hidden="true">
+                <svg viewBox="0 0 64 64">
+                  <path
+                    d="M12 26c8-6 14 6 20 0s12-6 20 0M12 38c8-6 14 6 20 0s12-6 20 0"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+              <div class="title-wrapper">
+                <h3 class="title">Correntes</h3>
+              </div>
+              <p class="subtitle">
+                Rios cristalinos que fluem pelo cânion noturno carregando reflexos lunares contínuos.
+              </p>
+            </article>
+
+            <article id="home-everyone__traders" class="everyone-item">
+              <div class="icon-wrapper" aria-hidden="true">
+                <svg viewBox="0 0 64 64">
+                  <circle cx="32" cy="32" r="4" fill="currentColor" />
+                  <circle cx="20" cy="22" r="2" fill="#8be9fd" />
+                  <circle cx="45" cy="24" r="2.2" fill="#a594ff" />
+                  <circle cx="24" cy="44" r="1.8" fill="#a594ff" />
+                  <circle cx="43" cy="42" r="2" fill="#8be9fd" />
+                  <path
+                    d="M32 14v6M32 44v6M14 32h6M44 32h6"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+              <div class="title-wrapper">
+                <h3 class="title">Vagalumes</h3>
+              </div>
+              <p class="subtitle">
+                Enxames efêmeros de luz viva dançando entre a brisa fria dos pinheiros ancestrais.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 5. RELAYERS / TRANSCENDÊNCIA (200vh: 100vh content + 100vh padding-bottom) -->
+        <section id="home-relayers" class="section" aria-label="Transcendência">
+          <div class="section__content">
+            <div class="logo" aria-hidden="true">
+              <svg viewBox="0 0 120 120" aria-hidden="true">
+                <path
+                  d="M60 18L102 60L60 102L18 60Z"
+                  fill="none"
+                  stroke="#8be9fd"
+                  stroke-width="1.1"
+                  stroke-opacity="0.6"
+                />
+                <path
+                  d="M60 34L86 60L60 86L34 60Z"
+                  fill="none"
+                  stroke="#a594ff"
+                  stroke-width="1.1"
+                  stroke-opacity="0.75"
+                />
+              </svg>
+              <!-- Canvas 6: Portal Losango Relayers -->
+              <canvas id="home-relayers__logo-canvas"></canvas>
+            </div>
+
+            <div class="title-wrapper">
+              <h2 class="title">Transcendência</h2>
+            </div>
+
+            <p class="description">
+              Um portal cristalino entre a floresta profunda e o espelho das estrelas.
+            </p>
+          </div>
+        </section>
+
+        <!-- 6. POOL / UM ESPELHO INFINITO (420vh: 100vh content + 320vh padding-bottom) -->
+        <section id="home-pool" class="section" aria-label="Um Espelho Infinito">
+          <div class="section__content">
+            <h2 class="title">
+              <span>Um Espelho</span>
+              <span>Infinito</span>
+            </h2>
+
+            <p class="description">
+              Águas serenas refletem o cosmos enquanto a brisa noturna guia cada centelha pela superfície.
+            </p>
+
+            <a id="home-pool__cta" class="button" href="#home-join">
+              <span class="cta-label">Explorar Santuário</span>
+              <span class="cta-badge" aria-hidden="true">
+                <svg viewBox="0 0 16 16">
+                  <path
+                    d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+            </a>
+          </div>
+        </section>
+
+        <!-- 7. JOIN / SOB AS ESTRELAS DE NOCTIS (100vh) -->
+        <footer id="home-join" class="section" aria-label="Sob as Estrelas de Noctis">
+          <div class="section__content">
+            <div class="subtitle">Perto do cume</div>
+
+            <h2 class="title">
+              <span>Sob as Estrelas</span>
+              <span>de Noctis</span>
+            </h2>
+
+            <div id="home-join__buttons" class="btn2">
+              <a href="#home-hero" class="button button--primary">
+                <span class="cta-label">Comunidade</span>
+                <span class="cta-badge" aria-hidden="true">
+                  <svg viewBox="0 0 16 16">
+                    <path
+                      d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </span>
+              </a>
+              <a href="#home-everblade" class="button button--ghost">
+                <span>Manifesto</span>
+              </a>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Canvas 2: Overlay 2D de Transição Losango -->
+    <canvas id="transition-canvas" aria-hidden="true"></canvas>
+
+    <!-- Camada Fixa de Interface, Header, Navegação por Capítulos, Indicador de Scroll & Preloader -->
+    <div id="ui">
+      <header id="site-header">
+        <div id="site-header__logo">
+          <a href="#home-hero" aria-label="Noctis — Voltar ao topo">
+            <svg viewBox="0 0 156 32" aria-hidden="true">
+              <path
+                d="M16 3L29 16L16 29L3 16Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M16 9.5L22.5 16L16 22.5L9.5 16Z"
+                fill="currentColor"
+                fill-opacity="0.18"
+                stroke="currentColor"
+                stroke-width="0.9"
+              />
+              <text
+                x="40"
+                y="21"
+                fill="currentColor"
+                font-family="Cormorant Garamond, Georgia, serif"
+                font-size="18"
+                font-weight="500"
+                letter-spacing="5"
+              >
+                NOCTIS
+              </text>
+            </svg>
+          </a>
+        </div>
+
+        <div id="site-header__kicker">Santuário Noturno</div>
+
+        <a id="site-header__cta" class="header-cta" href="#home-join">
+          <span class="cta-label">Explorar</span>
+          <span class="cta-badge" aria-hidden="true">
+            <svg viewBox="0 0 16 16">
+              <path
+                d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+        </a>
+
+        <div id="site-header__mobile">
+          <div id="site-header__mobile-logo">
+            <a href="#home-hero" aria-label="Noctis — Voltar ao topo">
+              <svg viewBox="0 0 156 32" aria-hidden="true">
+                <path
+                  d="M16 3L29 16L16 29L3 16Z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <path
+                  d="M16 9.5L22.5 16L16 22.5L9.5 16Z"
+                  fill="currentColor"
+                  fill-opacity="0.18"
+                  stroke="currentColor"
+                  stroke-width="0.9"
+                />
+                <text
+                  x="40"
+                  y="21"
+                  fill="currentColor"
+                  font-family="Cormorant Garamond, Georgia, serif"
+                  font-size="18"
+                  font-weight="500"
+                  letter-spacing="5"
+                >
+                  NOCTIS
+                </text>
+              </svg>
+            </a>
+          </div>
+
+          <a id="site-header__mobile-cta" class="header-cta" href="#home-join">
+            <span class="cta-label">Explorar</span>
+            <span class="cta-badge" aria-hidden="true">
+              <svg viewBox="0 0 16 16">
+                <path
+                  d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </a>
+        </div>
+      </header>
+
+      <nav id="navbar" aria-label="Capítulos da jornada">
+        <ul>
+          <li data-section="home-hero" data-offset="0" class="is-active">
+            <span class="navbar__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M12 3.5L20.5 12L12 20.5L3.5 12Z" fill="none" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+            </span>
+            <span class="navbar__label">Ápice</span>
+          </li>
+          <li data-section="home-everblade" data-offset="0.5">
+            <span class="navbar__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M12 3v18M6.5 11.5L12 17l5.5-5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+            <span class="navbar__label">Raiz</span>
+          </li>
+          <li data-section="home-evernet|home-everyone" data-offset="-0.7">
+            <span class="navbar__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M3.5 12c4.2-5.2 12.8-5.2 17 0-4.2 5.2-12.8 5.2-17 0Z" fill="none" stroke="currentColor" stroke-width="1.3" />
+                <circle cx="12" cy="12" r="2.2" fill="currentColor" />
+              </svg>
+            </span>
+            <span class="navbar__label">Fluxo</span>
+          </li>
+          <li data-section="home-relayers" data-offset="0">
+            <span class="navbar__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M12 3L21 12L12 21L3 12Z" fill="none" stroke="currentColor" stroke-width="1.3" />
+                <path d="M12 7.5L16.5 12L12 16.5L7.5 12Z" fill="none" stroke="currentColor" stroke-width="1.2" />
+              </svg>
+            </span>
+            <span class="navbar__label">Portal</span>
+          </li>
+          <li data-section="home-pool" data-offset="2.35">
+            <span class="navbar__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.3" />
+                <path d="M7 13.5c2.2 1.8 7.8 1.8 10 0" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="navbar__label">Espelho</span>
+          </li>
+        </ul>
+      </nav>
+
+      <div id="scroll-indicator" aria-hidden="true">
+        <div id="scroll-indicator__bar"></div>
+      </div>
+
+      <div id="preloader" aria-live="polite">
+        <!-- Canvas 3: Máscara Losango Animada do Preloader -->
+        <canvas id="preloader-canvas" aria-hidden="true"></canvas>
+
+        <div id="preloader-logo">
+          <svg viewBox="0 0 180 180" aria-hidden="true">
+            <path
+              d="M90 16L164 90L90 164L16 90Z"
+              fill="none"
+              stroke="#eceff8"
+              stroke-width="1.25"
+            />
+            <path
+              d="M90 38L142 90L90 142L38 90Z"
+              fill="none"
+              stroke="#8be9fd"
+              stroke-width="1.05"
+            />
+            <path
+              d="M90 60L120 90L90 120L60 90Z"
+              fill="#a594ff"
+              fill-opacity="0.18"
+              stroke="#a594ff"
+              stroke-width="1.05"
+            />
+            <path
+              d="M90 76L104 90L90 104L76 90Z"
+              fill="#8be9fd"
+              fill-opacity="0.5"
+            />
+            <rect x="89.25" y="2" width="1.5" height="20" fill="#8be9fd" />
+            <rect x="89.25" y="158" width="1.5" height="20" fill="#8be9fd" />
+            <rect x="2" y="89.25" width="20" height="1.5" fill="#a594ff" />
+            <rect x="158" y="89.25" width="20" height="1.5" fill="#a594ff" />
+          </svg>
+        </div>
+
+        <div id="preloader-percent">0%</div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
