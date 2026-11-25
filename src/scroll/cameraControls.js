@@ -26,6 +26,7 @@ const LOCAL_Z = new Vector3(0, 0, 1);
 const SCENE2_WIDTH = 250;
 const SCENE2_HEIGHT = 1500;
 const MOBILE_FOCAL_MULTIPLIER = 2.25;
+const SCENE2_QUAT = new Quaternion().setFromEuler(new Euler(-Math.PI / 2, 0, -Math.PI / 2));
 
 const getFov = (focal) => 2 * Math.atan(APY_DESKTOP / 2 / focal) * RAD_TO_DEG;
 const getFovMobile = (focal) => 2 * Math.atan(APY_MOBILE / 2 / focal) * RAD_TO_DEG;
@@ -354,6 +355,24 @@ class CameraControls {
     this._v1 = new Vector3();
     this._v2 = new Vector3();
 
+    // Base-pose cache so stationary scroll skips spline/slerp/atan/projection rebuilds
+    this._cachedPos = new Vector3();
+    this._cachedQuat = new Quaternion();
+    this._cachedFov = 45;
+    this._cachedFocusDist = 740;
+    this._cachedCamDist = 370;
+    this._cachedMode = -1;
+    this._cachedRatio = -1;
+    this._cachedMobile = null;
+    this._cachedStartTime = -1;
+    this._cachedVw = -1;
+    this._cachedVh = -1;
+
+    this._lastProjFov = -1;
+    this._lastProjAspect = -1;
+    this._lastProjNear = -1;
+    this._lastProjFar = -1;
+
     this._camera = null;
     this._orbitControls = null;
     this._orbitCamera = null;
@@ -382,6 +401,10 @@ class CameraControls {
       this._camera.position.copy(this.DEFAULT_CAMERA_POSITION);
       this._applyCameraAnimation(this._camera, this.scene1, 0);
       this._camera.updateProjectionMatrix();
+      this._lastProjFov = this._camera.fov;
+      this._lastProjAspect = this._camera.aspect;
+      this._lastProjNear = this._camera.near;
+      this._lastProjFar = this._camera.far;
     }
 
     properties.bokehFocusDistance = this.bokehFocusDistance;
@@ -393,7 +416,10 @@ class CameraControls {
     }
   }
 
-  resize() {}
+  resize() {
+    this._cachedMode = -1;
+    this._lastProjAspect = -1;
+  }
 
   getScene1PositionZ(ratio = this.scene1AnimationRatio) {
     const track = this.scene1;
@@ -460,41 +486,134 @@ class CameraControls {
     if (!cam) return;
     this._camera = cam;
 
-    cam.matrix.identity();
-    cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
-    this.cameraDistance = 1;
+    cam.scale.set(1, 1, 1);
 
-    if (this.scene1.cameraAnimationCount) {
-      this._applyCameraAnimation(cam, this.scene1, this.scene1AnimationRatio);
-      cam.fov += math.fit(properties.startTime, 0.2, 2.0, 5, 0, ease.cubicOut);
-      cam.translateZ(
-        math.fit(properties.startTime, 0.2, 2.0, -200, 0, ease.cubicOut)
-      );
-    }
-
-    if (this.scene2AnimationRatio > 0) {
-      this.cameraDistance = 300;
-      const r = 150;
-      const vw = Math.max(1, properties.viewportWidth);
-      const vh = Math.max(1, properties.viewportHeight);
-      const span = (SCENE2_WIDTH * vh) / vw;
-      const travelLength = SCENE2_HEIGHT - span * 2;
-
-      cam.fov = Math.atan(span / 2 / r) * RAD_TO_DEG * 2;
-      cam.position.set(
-        math.fit(this.scene2AnimationRatio, 0, 1, travelLength / 2, -travelLength / 2),
-        r,
-        0
-      );
-      cam.rotation.set(-Math.PI / 2, 0, -Math.PI / 2);
-      this.bokehFocusDistance = r;
-    }
+    const isMobile = properties.isMobileLayout;
+    let mode = 0;
+    let activeRatio = 0;
 
     if (this.scene3.cameraAnimationCount && this.scene3AnimationRatio > 0) {
-      this._applyCameraAnimation(cam, this.scene3, this.scene3AnimationRatio);
+      mode = 3;
+      activeRatio = this.scene3AnimationRatio;
+    } else if (this.scene2AnimationRatio > 0) {
+      mode = 2;
+      activeRatio = this.scene2AnimationRatio;
+    } else if (this.scene1.cameraAnimationCount) {
+      mode = 1;
+      activeRatio = this.scene1AnimationRatio;
     }
 
-    cam.updateProjectionMatrix();
+    if (mode === 3) {
+      if (
+        this._cachedMode !== 3 ||
+        this._cachedRatio !== activeRatio ||
+        this._cachedMobile !== isMobile
+      ) {
+        this._applyCameraAnimation(cam, this.scene3, activeRatio);
+        this._cachedPos.copy(cam.position);
+        this._cachedQuat.copy(cam.quaternion);
+        this._cachedFov = cam.fov;
+        this._cachedFocusDist = this.bokehFocusDistance;
+        this._cachedCamDist = this.cameraDistance;
+        this._cachedMode = 3;
+        this._cachedRatio = activeRatio;
+        this._cachedMobile = isMobile;
+      } else {
+        cam.position.copy(this._cachedPos);
+        cam.quaternion.copy(this._cachedQuat);
+        cam.fov = this._cachedFov;
+        this.bokehFocusDistance = this._cachedFocusDist;
+        this.cameraDistance = this._cachedCamDist;
+      }
+    } else if (mode === 2) {
+      const vw = Math.max(1, properties.viewportWidth);
+      const vh = Math.max(1, properties.viewportHeight);
+      if (
+        this._cachedMode !== 2 ||
+        this._cachedRatio !== activeRatio ||
+        this._cachedVw !== vw ||
+        this._cachedVh !== vh
+      ) {
+        this.cameraDistance = 300;
+        const r = 150;
+        const span = (SCENE2_WIDTH * vh) / vw;
+        const travelLength = SCENE2_HEIGHT - span * 2;
+
+        cam.fov = Math.atan(span / 2 / r) * RAD_TO_DEG * 2;
+        cam.position.set(
+          math.fit(activeRatio, 0, 1, travelLength / 2, -travelLength / 2),
+          r,
+          0
+        );
+        cam.quaternion.copy(SCENE2_QUAT);
+        this.bokehFocusDistance = r;
+
+        this._cachedPos.copy(cam.position);
+        this._cachedQuat.copy(cam.quaternion);
+        this._cachedFov = cam.fov;
+        this._cachedFocusDist = this.bokehFocusDistance;
+        this._cachedCamDist = this.cameraDistance;
+        this._cachedMode = 2;
+        this._cachedRatio = activeRatio;
+        this._cachedVw = vw;
+        this._cachedVh = vh;
+      } else {
+        cam.position.copy(this._cachedPos);
+        cam.quaternion.copy(this._cachedQuat);
+        cam.fov = this._cachedFov;
+        this.bokehFocusDistance = this._cachedFocusDist;
+        this.cameraDistance = this._cachedCamDist;
+      }
+    } else if (mode === 1) {
+      // Once properties.startTime >= 2.0, intro zoom/FOV ease is identically 0
+      const startKey = properties.startTime >= 2.0 ? 2.0 : properties.startTime;
+      if (
+        this._cachedMode !== 1 ||
+        this._cachedRatio !== activeRatio ||
+        this._cachedMobile !== isMobile ||
+        this._cachedStartTime !== startKey
+      ) {
+        this._applyCameraAnimation(cam, this.scene1, activeRatio);
+        if (startKey < 2.0) {
+          cam.fov += math.fit(startKey, 0.2, 2.0, 5, 0, ease.cubicOut);
+          cam.translateZ(
+            math.fit(startKey, 0.2, 2.0, -200, 0, ease.cubicOut)
+          );
+        }
+        this._cachedPos.copy(cam.position);
+        this._cachedQuat.copy(cam.quaternion);
+        this._cachedFov = cam.fov;
+        this._cachedFocusDist = this.bokehFocusDistance;
+        this._cachedCamDist = this.cameraDistance;
+        this._cachedMode = 1;
+        this._cachedRatio = activeRatio;
+        this._cachedMobile = isMobile;
+        this._cachedStartTime = startKey;
+      } else {
+        cam.position.copy(this._cachedPos);
+        cam.quaternion.copy(this._cachedQuat);
+        cam.fov = this._cachedFov;
+        this.bokehFocusDistance = this._cachedFocusDist;
+        this.cameraDistance = this._cachedCamDist;
+      }
+    } else {
+      cam.position.set(0, 0, 0);
+      cam.quaternion.identity();
+      this.cameraDistance = 1;
+    }
+
+    if (
+      cam.fov !== this._lastProjFov ||
+      cam.aspect !== this._lastProjAspect ||
+      cam.near !== this._lastProjNear ||
+      cam.far !== this._lastProjFar
+    ) {
+      cam.updateProjectionMatrix();
+      this._lastProjFov = cam.fov;
+      this._lastProjAspect = cam.aspect;
+      this._lastProjNear = cam.near;
+      this._lastProjFar = cam.far;
+    }
 
     cam.translateZ(-this.cameraDistance);
 
@@ -513,21 +632,27 @@ class CameraControls {
     cam.quaternion.multiply(this._q1);
     cam.translateZ(this.cameraDistance);
 
-    cam.matrix.compose(cam.position, cam.quaternion, cam.scale);
+    const hasShake =
+      properties.cameraShakePositionStrength !== 0 ||
+      properties.cameraShakeRotationStrength !== 0;
 
-    this._brownianMotion.positionAmplitude = properties.cameraShakePositionStrength;
-    this._brownianMotion.positionFrequency = properties.cameraShakePositionSpeed;
-    this._brownianMotion.rotationAmplitude = properties.cameraShakeRotationStrength;
-    this._brownianMotion.rotationFrequency = properties.cameraShakeRotationSpeed;
-    this._brownianMotion.update(dt);
+    if (hasShake) {
+      cam.matrix.compose(cam.position, cam.quaternion, cam.scale);
 
-    const shakeMatrix =
-      this._brownianMotion.matrix || this._brownianMotion._matrix;
-    if (shakeMatrix) {
-      cam.matrix.multiply(shakeMatrix);
+      this._brownianMotion.positionAmplitude = properties.cameraShakePositionStrength;
+      this._brownianMotion.positionFrequency = properties.cameraShakePositionSpeed;
+      this._brownianMotion.rotationAmplitude = properties.cameraShakeRotationStrength;
+      this._brownianMotion.rotationFrequency = properties.cameraShakeRotationSpeed;
+      this._brownianMotion.update(dt);
+
+      const shakeMatrix =
+        this._brownianMotion.matrix || this._brownianMotion._matrix;
+      if (shakeMatrix) {
+        cam.matrix.multiply(shakeMatrix);
+      }
+
+      cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
     }
-
-    cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
 
     if (properties.cameraDirection) {
       cam.getWorldDirection(properties.cameraDirection);

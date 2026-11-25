@@ -17,6 +17,12 @@ import { scene3 } from '../webgl/scene3.js';
 import { postprocessing } from '../webgl/postprocessing.js';
 import { proceduralAssets } from '../webgl/proceduralAssets.js';
 
+const MAX_CANVAS_2D_DPR = 1.5;
+
+function getCanvas2DDpr() {
+  return Math.min(MAX_CANVAS_2D_DPR, settings.DPR || 1);
+}
+
 function bindInternalAnchorScroll(anchorEl) {
   if (!anchorEl || anchorEl.__hasVirtualScrollBound) return;
   const href = anchorEl.getAttribute('href') || '';
@@ -38,6 +44,8 @@ class Section {
     this.domParent = null;
     this.domContainer = null;
     this.domContent = null;
+    this._isContentVisible = null;
+    this._lastPinScreenY = NaN;
   }
 
   preInit(id, domParent) {
@@ -50,6 +58,21 @@ class Section {
     this.domContent = this.domContainer
       ? this.domContainer.querySelector('.section__content')
       : null;
+    this._isContentVisible = null;
+    this._lastPinScreenY = NaN;
+  }
+
+  _syncContentPin(isVisible, screenY) {
+    if (!this.domContent) return;
+    if (isVisible !== this._isContentVisible) {
+      this._isContentVisible = isVisible;
+      this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
+      this.domContent.classList.toggle('is-section-visible', isVisible);
+    }
+    if (isVisible && screenY !== this._lastPinScreenY) {
+      this._lastPinScreenY = screenY;
+      this.domContent.style.transform = `translateY(${-screenY}px)`;
+    }
   }
 
   init() {}
@@ -126,6 +149,14 @@ class HomeEverblade extends Section {
     this._wrapperHeight = 120;
     this._leftWidth = 140;
     this._rightWidth = 150;
+    this._staticTransformsApplied = false;
+    this._lastWordOpacity = -1;
+    this._lastLeftX = NaN;
+    this._lastRightX = NaN;
+    this._lastSubtitleReveal = -1;
+    this._lastBgOpacity = -1;
+    this._lastGlassOff = null;
+    this._canvasCleared = false;
   }
 
   preInit(domParent) {
@@ -141,6 +172,10 @@ class HomeEverblade extends Section {
     this.domDescription = this.domContainer.querySelector('.description');
     this.domSubtitle = this.domContainer.querySelector('.subtitle');
     this.domLogoBg = this.domContainer.querySelector('#home-everblade__logo');
+    if (this.domLogoBg) {
+      this.domLogoBg.classList.add('is-glass-off');
+      this._lastGlassOff = true;
+    }
 
     this.domSubtitleSpans = Array.from(this.domSubtitle.querySelectorAll('span'));
     this.domSubtitleSpans.forEach((span) => {
@@ -190,9 +225,10 @@ class HomeEverblade extends Section {
     this.domSubtitle._height = unscaledH;
 
     if (this.canvas) {
+      const dpr = getCanvas2DDpr();
       const canvasRect = this.canvas.getBoundingClientRect();
       this.canvasSize.set(canvasRect.width, canvasRect.height);
-      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(settings.DPR);
+      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(dpr);
       this.canvas.width = Math.max(1, Math.round(this.canvasSizeDpr.x));
       this.canvas.height = Math.max(1, Math.round(this.canvasSizeDpr.y));
     }
@@ -238,6 +274,14 @@ class HomeEverblade extends Section {
       };
     });
 
+    this._staticTransformsApplied = false;
+    this._lastWordOpacity = -1;
+    this._lastLeftX = NaN;
+    this._lastRightX = NaN;
+    this._lastSubtitleReveal = -1;
+    this._lastBgOpacity = -1;
+    this._canvasCleared = false;
+    this._lastPinScreenY = NaN;
     this._needsUpdate = true;
   }
 
@@ -250,8 +294,7 @@ class HomeEverblade extends Section {
     const ratio = math.fit(showScreenOffset, 0, viewSize, 0, 1);
     const isVisible = ratio > 0 && ratio < 1;
 
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
+    this._syncContentPin(isVisible, screenY);
 
     // Ratios 3D da Cena 1 sincronizados 1:1 com a posicao Z da camera
     const camZ = cameraControls.getScene1PositionZ(
@@ -287,8 +330,12 @@ class HomeEverblade extends Section {
     const subtitleReveal =
       math.fit(ratio, 0.21, 0.27, 0, 1) * math.fit(ratio, 0.74, 0.79, 1, 0);
 
-    for (let i = 0; i < this.domSubtitleSpans.length; i++) {
-      this.domSubtitleSpans[i]._animation.update(subtitleReveal);
+    if (subtitleReveal !== this._lastSubtitleReveal || this._needsUpdate) {
+      this._lastSubtitleReveal = subtitleReveal;
+      for (let i = 0; i < this.domSubtitleSpans.length; i++) {
+        this.domSubtitleSpans[i]._animation.update(subtitleReveal);
+      }
+      this.domSubtitle.style.transform = `translate(-50%, -50%) scale(${0.9 + 0.1 * subtitleReveal})`;
     }
 
     if (this.domDescription._splitted && this.domDescription._splitted.lines) {
@@ -348,15 +395,30 @@ class HomeEverblade extends Section {
       wordOpacity = 0;
     }
 
-    this.domTitle.style.transform = 'none';
-    this.domTitleLeft.style.transform = 'none';
-    this.domTitleRight.style.transform = 'none';
-    this.domTitleLeftChild.style.opacity = String(wordOpacity);
-    this.domTitleRightChild.style.opacity = String(wordOpacity);
-    this.domTitleLeftChild.style.transform = `translate3d(${leftX}px, 0, 0)`;
-    this.domTitleRightChild.style.transform = `translate3d(${rightX}px, 0, 0)`;
-    this.domSubtitle.style.transform = `translate(-50%, -50%) scale(${0.9 + 0.1 * subtitleReveal})`;
-    this.domDescription.style.transform = 'translate3d(0, 0, 0)';
+    if (!this._staticTransformsApplied) {
+      this._staticTransformsApplied = true;
+      this.domTitle.style.transform = 'none';
+      this.domTitleLeft.style.transform = 'none';
+      this.domTitleRight.style.transform = 'none';
+      this.domDescription.style.transform = 'translate3d(0, 0, 0)';
+    }
+
+    if (wordOpacity !== this._lastWordOpacity) {
+      this._lastWordOpacity = wordOpacity;
+      const opStr = wordOpacity === 1 ? '1' : '0';
+      this.domTitleLeftChild.style.opacity = opStr;
+      this.domTitleRightChild.style.opacity = opStr;
+    }
+
+    if (leftX !== this._lastLeftX) {
+      this._lastLeftX = leftX;
+      this.domTitleLeftChild.style.transform = `translate3d(${leftX}px, 0, 0)`;
+    }
+
+    if (rightX !== this._lastRightX) {
+      this._lastRightX = rightX;
+      this.domTitleRightChild.style.transform = `translate3d(${rightX}px, 0, 0)`;
+    }
 
     this.drawCanvasLogo(ratio, this._needsUpdate);
     this._needsUpdate = false;
@@ -367,15 +429,25 @@ class HomeEverblade extends Section {
     this.canvasAnimationsRatio = ratio;
 
     if (ratio < 0.09 || ratio > 0.97) {
-      if (this.ctx && this.canvas) {
+      if (this.ctx && this.canvas && (!this._canvasCleared || force)) {
+        this._canvasCleared = true;
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       }
       if (this.domLogoBg) {
-        this.domLogoBg.style.setProperty('--opacity', '0');
+        if (this._lastBgOpacity !== 0 || force) {
+          this._lastBgOpacity = 0;
+          this.domLogoBg.style.setProperty('--opacity', '0');
+        }
+        if (this._lastGlassOff !== true) {
+          this._lastGlassOff = true;
+          this.domLogoBg.classList.add('is-glass-off');
+        }
       }
       return;
     }
+
+    this._canvasCleared = false;
 
     let logoRatio = 0.55;
     if (ratio < 0.13) {
@@ -397,7 +469,7 @@ class HomeEverblade extends Section {
         this.ctx,
         this.canvasSize.x,
         this.canvasSize.y,
-        settings.DPR,
+        getCanvas2DDpr(),
         logoRatio,
         properties.isMobileLayout
       );
@@ -407,7 +479,18 @@ class HomeEverblade extends Section {
       const bgOpacity =
         math.fit(ratio, 0.2, 0.24, 0, 1) *
         math.fit(ratio, 0.76, 0.795, 1, 0);
-      this.domLogoBg.style.setProperty('--opacity', String(bgOpacity));
+      const isGlassOff = bgOpacity <= 0.002;
+      if (isGlassOff !== this._lastGlassOff) {
+        this._lastGlassOff = isGlassOff;
+        this.domLogoBg.classList.toggle('is-glass-off', isGlassOff);
+      }
+      if (bgOpacity !== this._lastBgOpacity || force) {
+        this._lastBgOpacity = bgOpacity;
+        this.domLogoBg.style.setProperty(
+          '--opacity',
+          bgOpacity <= 0.002 ? '0' : bgOpacity >= 0.998 ? '1' : String(bgOpacity)
+        );
+      }
     }
   }
 }
@@ -424,6 +507,11 @@ class HomeHero extends Section {
     this.domKicker = null;
     this.domScrollCue = null;
     this._scene1RangePair = [null, null];
+    this._lastKickerY = NaN;
+    this._lastCueAlpha = -1;
+    this._lastCueShiftY = NaN;
+    this._lastCueVisible = null;
+    this._childrenSettledHidden = false;
   }
 
   preInit(domParent) {
@@ -460,37 +548,59 @@ class HomeHero extends Section {
     const fadeOutEnd = 1 - math.fit(showScreenOffset, viewSize - 0.5, viewSize, 0, 1);
     const isVisible = heroScrollRatio < 1;
 
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
+    this._syncContentPin(isVisible, screenY);
 
-    if (this.domKicker && this.domKicker._animation) {
-      const introKicker = math.fit(
-        properties.startTime,
-        1.75,
-        2.75,
-        0,
-        1,
-        ease.cubicOut
-      );
-      const kickerRatio = fadeOutEnd * introKicker;
-      this.domKicker._animation.update(kickerRatio);
-      this.domKicker.style.transform = `translate3d(-50%, ${math.mix(-100, 0, introKicker)}%, 0)`;
-    }
+    if (isVisible || !this._childrenSettledHidden) {
+      if (this.domKicker && this.domKicker._animation) {
+        const introKicker = math.fit(
+          properties.startTime,
+          1.75,
+          2.75,
+          0,
+          1,
+          ease.cubicOut
+        );
+        const kickerRatio = fadeOutEnd * introKicker;
+        this.domKicker._animation.update(kickerRatio);
+        const kickerY = math.mix(-100, 0, introKicker);
+        if (kickerY !== this._lastKickerY) {
+          this._lastKickerY = kickerY;
+          this.domKicker.style.transform = `translate3d(-50%, ${kickerY}%, 0)`;
+        }
+      }
 
-    if (this.domSubtitleCTA && this.domSubtitleCTA._animation) {
-      const subtitleRatio =
-        math.fit(heroScrollRatio, 0, 0.25, 1, 0) *
-        math.fit(properties.startTime, 2.0, 2.5, 0, 1);
-      this.domSubtitleCTA._animation.update(subtitleRatio);
-    }
+      if (this.domSubtitleCTA && this.domSubtitleCTA._animation) {
+        const subtitleRatio =
+          math.fit(heroScrollRatio, 0, 0.25, 1, 0) *
+          math.fit(properties.startTime, 2.0, 2.5, 0, 1);
+        this.domSubtitleCTA._animation.update(subtitleRatio);
+      }
 
-    if (this.domScrollCue) {
-      const cueIntro = math.fit(properties.startTime, 2.0, 2.8, 0, 1, ease.cubicOut);
-      const cueScrollFade = math.fit(heroScrollRatio, 0, 0.16, 1, 0);
-      const cueAlpha = cueIntro * cueScrollFade;
-      const cueShiftY = (1 - cueIntro) * 14 + (1 - cueScrollFade) * 10;
-      this.domScrollCue.style.opacity = String(cueAlpha);
-      this.domScrollCue.style.transform = `translate3d(-50%, ${cueShiftY}px, 0)`;
+      if (this.domScrollCue) {
+        const cueIntro = math.fit(properties.startTime, 2.0, 2.8, 0, 1, ease.cubicOut);
+        const cueScrollFade = math.fit(heroScrollRatio, 0, 0.16, 1, 0);
+        const rawAlpha = cueIntro * cueScrollFade;
+        const cueAlpha = rawAlpha <= 0.002 ? 0 : rawAlpha >= 0.998 ? 1 : rawAlpha;
+        const isCueVisible = cueAlpha > 0;
+        if (isCueVisible !== this._lastCueVisible) {
+          this._lastCueVisible = isCueVisible;
+          this.domScrollCue.style.visibility = isCueVisible ? 'visible' : 'hidden';
+        }
+        if (cueAlpha !== this._lastCueAlpha) {
+          this._lastCueAlpha = cueAlpha;
+          this.domScrollCue.style.opacity =
+            cueAlpha === 0 ? '0' : cueAlpha === 1 ? '1' : String(cueAlpha);
+        }
+        if (isCueVisible) {
+          const cueShiftY = (1 - cueIntro) * 14 + (1 - cueScrollFade) * 10;
+          if (Math.abs(cueShiftY - this._lastCueShiftY) > 0.01) {
+            this._lastCueShiftY = cueShiftY;
+            this.domScrollCue.style.transform = `translate3d(-50%, ${cueShiftY}px, 0)`;
+          }
+        }
+      }
+
+      this._childrenSettledHidden = !isVisible;
     }
 
     if (homeEverbladeSection.domContainer) {
@@ -512,6 +622,10 @@ class HomeHero extends Section {
 
     if (this.hasResized && this._domTitle) {
       this.hasResized = false;
+      if (this._lastPinScreenY !== screenY) {
+        this._lastPinScreenY = screenY;
+        this.domContent.style.transform = `translateY(${-screenY}px)`;
+      }
       const rect = this._domTitle.getBoundingClientRect();
       const vw = Math.max(1, properties.viewportWidth);
       const vh = Math.max(1, properties.viewportHeight);
@@ -561,6 +675,17 @@ class HomeEveryone extends Section {
       item._titleWrapper = item.querySelector('.title-wrapper');
       item._title = item.querySelector('.title');
       item._subtitle = item.querySelector('.subtitle');
+      item._lastVisible = null;
+      item._lastOpacity = -1;
+      item._lastTransformY = NaN;
+      item._lastIconEased = -1;
+      item._lastGlassOff = true;
+      item._lastTitleVal = -1;
+      item._lastSubVal = -1;
+      item._settledHidden = false;
+      if (item._iconWrapper) {
+        item._iconWrapper.classList.add('is-glass-off');
+      }
     });
 
     this.domKicker = this.domContainer.querySelector('.kicker');
@@ -570,6 +695,7 @@ class HomeEveryone extends Section {
     });
 
     this.animationsRatio = -1;
+    this._lastEnvelope = -1;
   }
 
   init() {}
@@ -585,6 +711,13 @@ class HomeEveryone extends Section {
     this.items.forEach((item) => {
       item.style.removeProperty('transform');
       item.style.removeProperty('opacity');
+      item._lastVisible = null;
+      item._lastOpacity = -1;
+      item._lastTransformY = NaN;
+      item._lastIconEased = -1;
+      item._lastTitleVal = -1;
+      item._lastSubVal = -1;
+      item._settledHidden = false;
 
       item._titleArray = new SplitType(item._title, {}).chars;
 
@@ -628,6 +761,8 @@ class HomeEveryone extends Section {
       item._height = Math.max(180, item.offsetHeight || 220);
     });
 
+    this._lastPinScreenY = NaN;
+    this._lastEnvelope = -1;
     this.update(0, true);
   }
 
@@ -644,8 +779,7 @@ class HomeEveryone extends Section {
     const envelope = enterEnvelope * exitEnvelope;
     const isVisible = envelope > 0;
 
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
+    this._syncContentPin(isVisible, screenY);
 
     // Curvas continuas para os 3 trilhos luminosos 3D do canion (Cena 2)
     const trail0 = envelope * math.fit(progress, 0.2, 0.34, 1, 0);
@@ -687,42 +821,80 @@ class HomeEveryone extends Section {
       const item = this.items[idx];
       const act = this._actRatios[idx] || 0;
       const isActVisible = act > 0.001;
-      item.style.visibility = isActVisible ? 'visible' : 'hidden';
+
+      if (!isActVisible && item._settledHidden && !force) {
+        continue;
+      }
+
+      if (isActVisible !== item._lastVisible || force) {
+        item._lastVisible = isActVisible;
+        item.style.visibility = isActVisible ? 'visible' : 'hidden';
+      }
 
       const cardOpacity = math.fit(act, 0, 0.22, 0, 1);
-      item.style.opacity = String(cardOpacity);
+      if (cardOpacity !== item._lastOpacity || force) {
+        item._lastOpacity = cardOpacity;
+        item.style.opacity =
+          cardOpacity <= 0 ? '0' : cardOpacity >= 1 ? '1' : String(cardOpacity);
+      }
 
-      const naturalTop = vh * 0.5 - (item._height || 220) * 0.5;
-      const kickerClearance = Math.max(12, this._kickerBottom + 24 - naturalTop);
-      const floatY = (1 - ease.cubicOut(math.fit(act, 0, 0.45, 0, 1))) * 18;
-      item.style.transform = `translate(-50%, calc(-50% + ${kickerClearance + floatY}px))`;
+      if (isActVisible || force) {
+        const naturalTop = vh * 0.5 - (item._height || 220) * 0.5;
+        const kickerClearance = Math.max(12, this._kickerBottom + 24 - naturalTop);
+        const floatY = (1 - ease.cubicOut(math.fit(act, 0, 0.45, 0, 1))) * 18;
+        const offsetY = kickerClearance + floatY;
+        if (Math.abs(offsetY - item._lastTransformY) > 0.02 || force) {
+          item._lastTransformY = offsetY;
+          item.style.transform = `translate(-50%, calc(-50% + ${offsetY}px))`;
+        }
+      }
 
       const iconEased = math.fit(act, 0.25, 0.65, 0, 1, ease.cubicInOut);
-      if (item._iconWrapper) {
-        item._iconWrapper.style.setProperty('--opacity', String(iconEased));
+      if (item._iconWrapper && (iconEased !== item._lastIconEased || force)) {
+        item._lastIconEased = iconEased;
+        const isGlassOff = iconEased <= 0.002;
+        if (isGlassOff !== item._lastGlassOff) {
+          item._lastGlassOff = isGlassOff;
+          item._iconWrapper.classList.toggle('is-glass-off', isGlassOff);
+        }
+        item._iconWrapper.style.setProperty(
+          '--opacity',
+          isGlassOff ? '0' : iconEased >= 0.998 ? '1' : String(iconEased)
+        );
         item._iconWrapper.style.transform = `rotate(${(1 - iconEased) * -45}deg) scale(${0.55 + 0.45 * iconEased})`;
       }
 
       const titleVal = math.fit(act, 0.04, 0.52, 0, 1);
-      if (item._titleArray) {
+      if (item._titleArray && (titleVal !== item._lastTitleVal || force)) {
+        item._lastTitleVal = titleVal;
         for (let c = 0; c < item._titleArray.length; c++) {
           item._titleArray[c]._updateAnimation(titleVal);
         }
       }
 
       const subVal = math.fit(act, 0.34, 0.95, 0, 1);
-      if (item._subtitleSplitted && item._subtitleSplitted.lines) {
+      if (
+        item._subtitleSplitted &&
+        item._subtitleSplitted.lines &&
+        (subVal !== item._lastSubVal || force)
+      ) {
+        item._lastSubVal = subVal;
         const subLines = item._subtitleSplitted.lines;
         for (let l = 0; l < subLines.length; l++) {
           subLines[l]._updateAnimation(subVal);
         }
       }
+
+      item._settledHidden = !isActVisible;
     }
 
-    for (let idx = 0; idx < this.domKicker._splitted.length; idx++) {
-      this.domKicker._splitted[idx]._animation.update(
-        math.fit(envelope, idx * 0.05, 0.2 + idx * 0.05, 0, 1)
-      );
+    if (envelope !== this._lastEnvelope || force) {
+      this._lastEnvelope = envelope;
+      for (let idx = 0; idx < this.domKicker._splitted.length; idx++) {
+        this.domKicker._splitted[idx]._animation.update(
+          math.fit(envelope, idx * 0.05, 0.2 + idx * 0.05, 0, 1)
+        );
+      }
     }
   }
 }
@@ -744,6 +916,15 @@ class HomeEvernet extends Section {
     this._descNaturalTop = 0;
     this._descHeight = 52;
     this._scene2RangePair = [null, null];
+    this._lastTitleOverflow = null;
+    this._lastSubOverflow = null;
+    this._lastHTitle = NaN;
+    this._lastHSub = NaN;
+    this._lastLogoScale = NaN;
+    this._lastUpShift = NaN;
+    this._lastDownShift = NaN;
+    this._lastLogoOpacity = -1;
+    this._lastGlassOff = null;
   }
 
   preInit(domParent) {
@@ -751,6 +932,10 @@ class HomeEvernet extends Section {
     if (!this.domContainer) return;
 
     this.domLogo = this.domContainer.querySelector('#home-evernet__logo');
+    if (this.domLogo) {
+      this.domLogo.classList.add('is-glass-off');
+      this._lastGlassOff = true;
+    }
     this.domLogoSVG = this.domLogo ? this.domLogo.querySelector('svg') : null;
     this.domTitleWrapper = this.domContainer.querySelector('.title-wrapper');
     this.domTitle = this.domTitleWrapper
@@ -800,9 +985,10 @@ class HomeEvernet extends Section {
     }
 
     if (this.canvas) {
+      const dpr = getCanvas2DDpr();
       const canvasRect = this.canvas.getBoundingClientRect();
       this.canvasSize.set(canvasRect.width, canvasRect.height);
-      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(settings.DPR);
+      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(dpr);
       this.canvas.width = Math.max(1, Math.round(this.canvasSizeDpr.x));
       this.canvas.height = Math.max(1, Math.round(this.canvasSizeDpr.y));
     }
@@ -857,6 +1043,15 @@ class HomeEvernet extends Section {
       };
     });
 
+    this._lastTitleOverflow = null;
+    this._lastSubOverflow = null;
+    this._lastHTitle = NaN;
+    this._lastHSub = NaN;
+    this._lastLogoScale = NaN;
+    this._lastUpShift = NaN;
+    this._lastDownShift = NaN;
+    this._lastLogoOpacity = -1;
+    this._lastPinScreenY = NaN;
     this.update(0, true);
   }
 
@@ -892,8 +1087,7 @@ class HomeEvernet extends Section {
     const ratio = math.fit(showScreenOffset, -0.45, endOffset, 0, 1);
     const isVisible = ratio > 0 && ratio < 1;
 
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
+    this._syncContentPin(isVisible, screenY);
 
     if (this.animationsRatio === ratio && !force) return;
     this.animationsRatio = ratio;
@@ -903,20 +1097,34 @@ class HomeEvernet extends Section {
     // Emergencia nitida para cima a partir da linha horizontal central (y = 50%)
     const hTitle = ease.cubicOut(math.fit(ratio, 0.08, 0.26, 0, 1));
     if (this.domTitle) {
-      this.domTitle.style.overflow = hTitle < 0.999 ? 'hidden' : 'visible';
+      const nextOverflow = hTitle < 0.999 ? 'hidden' : 'visible';
+      if (nextOverflow !== this._lastTitleOverflow) {
+        this._lastTitleOverflow = nextOverflow;
+        this.domTitle.style.overflow = nextOverflow;
+      }
     }
     if (this.domTitleSpan) {
-      this.domTitleSpan.style.transform = `translate3d(0, ${(1 - hTitle) * 116}%, 0)`;
+      if (hTitle !== this._lastHTitle || force) {
+        this._lastHTitle = hTitle;
+        this.domTitleSpan.style.transform = `translate3d(0, ${(1 - hTitle) * 116}%, 0)`;
+      }
       this.domTitleSpan._animation.update(1 - outroFade);
     }
 
     // Emergencia nitida para baixo a partir da linha horizontal central (y = 50%)
     const hSub = ease.cubicOut(math.fit(ratio, 0.11, 0.29, 0, 1));
     if (this.domSubtitle) {
-      this.domSubtitle.style.overflow = hSub < 0.999 ? 'hidden' : 'visible';
+      const nextSubOverflow = hSub < 0.999 ? 'hidden' : 'visible';
+      if (nextSubOverflow !== this._lastSubOverflow) {
+        this._lastSubOverflow = nextSubOverflow;
+        this.domSubtitle.style.overflow = nextSubOverflow;
+      }
     }
     if (this.domSubtitleSpan) {
-      this.domSubtitleSpan.style.transform = `translate3d(0, ${-(1 - hSub) * 116}%, 0)`;
+      if (hSub !== this._lastHSub || force) {
+        this._lastHSub = hSub;
+        this.domSubtitleSpan.style.transform = `translate3d(0, ${-(1 - hSub) * 116}%, 0)`;
+      }
       this.domSubtitleSpan._animation.update(1 - outroFade);
     } else if (this.domSubtitle && this.domSubtitle._animation) {
       this.domSubtitle._animation.update(hSub * (1 - outroFade));
@@ -953,7 +1161,8 @@ class HomeEvernet extends Section {
       1
     );
 
-    if (this.domLogo) {
+    if (this.domLogo && (logoFitScale !== this._lastLogoScale || force)) {
+      this._lastLogoScale = logoFitScale;
       this.domLogo.style.transform = `translate(-50%, -50%) scale(${logoFitScale})`;
     }
 
@@ -963,9 +1172,11 @@ class HomeEvernet extends Section {
     const neededUpShift = this._subtitleHeight + diamondRadius + 18;
     const maxUpShift = Math.max(0, vh * 0.5 - this._titleHeight - headerSafeY);
     const targetUpShift = Math.min(maxUpShift, Math.max(64, neededUpShift));
+    const appliedUpShift = -targetUpShift * spread;
 
-    if (this.domTitleWrapper) {
-      this.domTitleWrapper.style.transform = `translate3d(0, ${-targetUpShift * spread}px, 0)`;
+    if (this.domTitleWrapper && (appliedUpShift !== this._lastUpShift || force)) {
+      this._lastUpShift = appliedUpShift;
+      this.domTitleWrapper.style.transform = `translate3d(0, ${appliedUpShift}px, 0)`;
     }
 
     const desiredDescTop = vh * 0.5 + diamondRadius + 20;
@@ -977,9 +1188,11 @@ class HomeEvernet extends Section {
       maxDownShift,
       Math.max(0, desiredDescTop - this._descNaturalTop)
     );
+    const appliedDownShift = targetDownShift * spread;
 
-    if (this.domDescription) {
-      this.domDescription.style.transform = `translate3d(0, ${targetDownShift * spread}px, 0)`;
+    if (this.domDescription && (appliedDownShift !== this._lastDownShift || force)) {
+      this._lastDownShift = appliedDownShift;
+      this.domDescription.style.transform = `translate3d(0, ${appliedDownShift}px, 0)`;
     }
 
     this.drawCanvasLogo(ratio, force);
@@ -994,16 +1207,27 @@ class HomeEvernet extends Section {
         this.ctx,
         this.canvasSize.x,
         this.canvasSize.y,
-        settings.DPR,
+        getCanvas2DDpr(),
         ratio,
-        this.domLogo
+        null
       );
     }
 
     if (this.domLogo) {
       const logoOpacity =
         math.fit(ratio, 0.65, 0.7, 0, 1) * math.fit(ratio, 0.8, 0.9, 1, 0);
-      this.domLogo.style.setProperty('--opacity', String(logoOpacity));
+      const isGlassOff = logoOpacity <= 0.002;
+      if (isGlassOff !== this._lastGlassOff) {
+        this._lastGlassOff = isGlassOff;
+        this.domLogo.classList.toggle('is-glass-off', isGlassOff);
+      }
+      if (logoOpacity !== this._lastLogoOpacity || force) {
+        this._lastLogoOpacity = logoOpacity;
+        this.domLogo.style.setProperty(
+          '--opacity',
+          isGlassOff ? '0' : logoOpacity >= 0.998 ? '1' : String(logoOpacity)
+        );
+      }
     }
   }
 }
@@ -1024,6 +1248,16 @@ class HomeRelayers extends Section {
     this._naturalDescTop = 0;
     this._descHeight = 52;
     this._isCapturingPortal = false;
+    this._lastLogoScale = NaN;
+    this._lastGlassAlpha = -1;
+    this._lastGlassOff = null;
+    this._lastSvgAlpha = -1;
+    this._lastCanvasOpacity = -1;
+    this._lastTitleShiftY = NaN;
+    this._lastDescShiftY = NaN;
+    this._lastTitleRatio = -1;
+    this._lastDescRatio = -1;
+    this._lastDomSettledHidden = false;
   }
 
   preInit(domParent) {
@@ -1036,6 +1270,10 @@ class HomeRelayers extends Section {
 
     this.domDescription = this.domContainer.querySelector('.description');
     this.domLogo = this.domContainer.querySelector('.logo');
+    if (this.domLogo) {
+      this.domLogo.classList.add('is-glass-off');
+      this._lastGlassOff = true;
+    }
     this.domLogoSvg = this.domLogo ? this.domLogo.querySelector('svg') : null;
 
     this.canvas = document.getElementById('home-relayers__logo-canvas');
@@ -1053,6 +1291,7 @@ class HomeRelayers extends Section {
     if (this.domDescription) this.domDescription.style.removeProperty('transform');
 
     if (this.canvas) {
+      const dpr = getCanvas2DDpr();
       const canvasRect = this.canvas.getBoundingClientRect();
       const rawW = this.domLogo
         ? Math.max(this.domLogo.offsetWidth || 0, canvasRect.width)
@@ -1061,7 +1300,7 @@ class HomeRelayers extends Section {
         ? Math.max(this.domLogo.offsetHeight || 0, canvasRect.height)
         : canvasRect.height;
       this.canvasSize.set(rawW, rawH);
-      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(settings.DPR);
+      this.canvasSizeDpr.copy(this.canvasSize).multiplyScalar(dpr);
       this.canvas.width = Math.max(1, Math.round(this.canvasSizeDpr.x));
       this.canvas.height = Math.max(1, Math.round(this.canvasSizeDpr.y));
     }
@@ -1094,6 +1333,16 @@ class HomeRelayers extends Section {
       };
     });
 
+    this._lastLogoScale = NaN;
+    this._lastGlassAlpha = -1;
+    this._lastSvgAlpha = -1;
+    this._lastCanvasOpacity = -1;
+    this._lastTitleShiftY = NaN;
+    this._lastDescShiftY = NaN;
+    this._lastTitleRatio = -1;
+    this._lastDescRatio = -1;
+    this._lastPinScreenY = NaN;
+    this._lastDomSettledHidden = false;
     this.update(0, true);
   }
 
@@ -1106,88 +1355,127 @@ class HomeRelayers extends Section {
     const ratio = math.fit(showScreenOffset, 0.22, 1.92, 0, 1);
     const isVisible = ratio > 0 && ratio < 1;
 
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
-
-    const vh = Math.max(360, properties.viewportHeight);
-    const logoCenterY = vh * 0.5;
-    const headerSafeY = properties.isMobileLayout ? 72 : 88;
-    const bottomSafeY = vh - (properties.isMobileLayout ? 86 : 46);
-    const titleGap = properties.isMobileLayout ? 18 : 28;
-    const descGap = properties.isMobileLayout ? 18 : 30;
-
-    const maxTopRadius = Math.max(
-      64,
-      logoCenterY - headerSafeY - this._titleHeight - titleGap
-    );
-    const maxBottomRadius = Math.max(
-      64,
-      bottomSafeY - logoCenterY - this._descHeight - descGap
-    );
-    const safeDiamondRadius = Math.min(maxTopRadius, maxBottomRadius);
-    const rawLogoH = Math.max(180, this.canvasSize.y || 280);
-    const baseLogoScale = properties.isMobileLayout ? 0.76 : 0.9;
-    const logoScale = math.clamp(
-      Math.min(baseLogoScale, safeDiamondRadius / (rawLogoH * 0.48)),
-      0.5,
-      1
-    );
-    const diamondRadius = rawLogoH * logoScale * 0.48;
+    this._syncContentPin(isVisible, screenY);
 
     const rawPortal = math.fit(showScreenOffset, 1.42, 2.62, 0, 1);
-    const portalFade = 1 - math.fit(rawPortal, 0.0, 0.24, 0, 1);
 
-    if (this.domLogo) {
-      this.domLogo.style.transform = `translate(-50%, -50%) scale(${logoScale})`;
-      const glassAlpha =
-        math.fit(ratio, 0.14, 0.28, 0, 1) *
+    if (isVisible || !this._lastDomSettledHidden || force) {
+      const vh = Math.max(360, properties.viewportHeight);
+      const logoCenterY = vh * 0.5;
+      const headerSafeY = properties.isMobileLayout ? 72 : 88;
+      const bottomSafeY = vh - (properties.isMobileLayout ? 86 : 46);
+      const titleGap = properties.isMobileLayout ? 18 : 28;
+      const descGap = properties.isMobileLayout ? 18 : 30;
+
+      const maxTopRadius = Math.max(
+        64,
+        logoCenterY - headerSafeY - this._titleHeight - titleGap
+      );
+      const maxBottomRadius = Math.max(
+        64,
+        bottomSafeY - logoCenterY - this._descHeight - descGap
+      );
+      const safeDiamondRadius = Math.min(maxTopRadius, maxBottomRadius);
+      const rawLogoH = Math.max(180, this.canvasSize.y || 280);
+      const baseLogoScale = properties.isMobileLayout ? 0.76 : 0.9;
+      const logoScale = math.clamp(
+        Math.min(baseLogoScale, safeDiamondRadius / (rawLogoH * 0.48)),
+        0.5,
+        1
+      );
+      const diamondRadius = rawLogoH * logoScale * 0.48;
+      const portalFade = 1 - math.fit(rawPortal, 0.0, 0.24, 0, 1);
+
+      if (this.domLogo) {
+        if (logoScale !== this._lastLogoScale || force) {
+          this._lastLogoScale = logoScale;
+          this.domLogo.style.transform = `translate(-50%, -50%) scale(${logoScale})`;
+        }
+        const glassAlpha =
+          math.fit(ratio, 0.14, 0.28, 0, 1) *
+          math.fit(ratio, 0.68, 0.86, 1, 0) *
+          portalFade;
+        const isGlassOff = glassAlpha <= 0.002;
+        if (isGlassOff !== this._lastGlassOff) {
+          this._lastGlassOff = isGlassOff;
+          this.domLogo.classList.toggle('is-glass-off', isGlassOff);
+        }
+        if (glassAlpha !== this._lastGlassAlpha || force) {
+          this._lastGlassAlpha = glassAlpha;
+          this.domLogo.style.setProperty(
+            '--opacity',
+            isGlassOff ? '0' : glassAlpha >= 0.998 ? '1' : String(glassAlpha)
+          );
+        }
+      }
+
+      if (this.domLogoSvg) {
+        const svgAlpha =
+          math.fit(ratio, 0.12, 0.24, 0, 1) *
+          math.fit(ratio, 0.66, 0.84, 1, 0) *
+          portalFade;
+        if (svgAlpha !== this._lastSvgAlpha || force) {
+          this._lastSvgAlpha = svgAlpha;
+          this.domLogoSvg.style.opacity =
+            svgAlpha <= 0.002 ? '0' : svgAlpha >= 0.998 ? '1' : String(svgAlpha);
+        }
+      }
+
+      if (this.canvas && (portalFade !== this._lastCanvasOpacity || force)) {
+        this._lastCanvasOpacity = portalFade;
+        this.canvas.style.opacity =
+          portalFade <= 0.002 ? '0' : portalFade >= 0.998 ? '1' : String(portalFade);
+      }
+
+      const desiredTitleTop = Math.max(
+        headerSafeY,
+        logoCenterY - diamondRadius - titleGap - this._titleHeight
+      );
+      const desiredDescTop = Math.min(
+        bottomSafeY - this._descHeight,
+        Math.max(
+          logoCenterY + diamondRadius + descGap,
+          bottomSafeY - this._descHeight - (properties.isMobileLayout ? 16 : 26)
+        )
+      );
+      const titleShiftY = desiredTitleTop - this._naturalTitleTop;
+      const descShiftY = desiredDescTop - this._naturalDescTop;
+
+      const titleRatio =
+        math.fit(ratio, 0.08, 0.2, 0, 1) *
         math.fit(ratio, 0.68, 0.86, 1, 0) *
         portalFade;
-      this.domLogo.style.setProperty('--opacity', String(glassAlpha));
-    }
-    if (this.domLogoSvg) {
-      const svgAlpha =
-        math.fit(ratio, 0.12, 0.24, 0, 1) *
-        math.fit(ratio, 0.66, 0.84, 1, 0) *
-        portalFade;
-      this.domLogoSvg.style.opacity = String(svgAlpha);
-    }
-    if (this.canvas) {
-      this.canvas.style.opacity = String(portalFade);
-    }
-
-    const desiredTitleTop = Math.max(
-      headerSafeY,
-      logoCenterY - diamondRadius - titleGap - this._titleHeight
-    );
-    const desiredDescTop = Math.min(
-      bottomSafeY - this._descHeight,
-      Math.max(
-        logoCenterY + diamondRadius + descGap,
-        bottomSafeY - this._descHeight - (properties.isMobileLayout ? 16 : 26)
-      )
-    );
-    const titleShiftY = desiredTitleTop - this._naturalTitleTop;
-    const descShiftY = desiredDescTop - this._naturalDescTop;
-
-    const titleRatio =
-      math.fit(ratio, 0.08, 0.2, 0, 1) *
-      math.fit(ratio, 0.68, 0.86, 1, 0) *
-      portalFade;
-    this.domTitle._animation.update(titleRatio);
-    this.domTitleWrapper.style.transform = `translate3d(0, ${titleShiftY}px, 0)`;
-
-    const descRatio =
-      math.fit(ratio, 0.14, 0.28, 0, 1) *
-      math.fit(ratio, 0.64, 0.82, 1, 0) *
-      portalFade;
-    this.domDescription.style.transform = `translate3d(0, ${descShiftY}px, 0)`;
-    if (this.domDescription._splitted && this.domDescription._splitted.lines) {
-      const lines = this.domDescription._splitted.lines;
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (line._updateAnimation) line._updateAnimation(descRatio);
+      if (titleRatio !== this._lastTitleRatio || force) {
+        this._lastTitleRatio = titleRatio;
+        this.domTitle._animation.update(titleRatio);
       }
+      if (titleShiftY !== this._lastTitleShiftY || force) {
+        this._lastTitleShiftY = titleShiftY;
+        this.domTitleWrapper.style.transform = `translate3d(0, ${titleShiftY}px, 0)`;
+      }
+
+      const descRatio =
+        math.fit(ratio, 0.14, 0.28, 0, 1) *
+        math.fit(ratio, 0.64, 0.82, 1, 0) *
+        portalFade;
+      if (descShiftY !== this._lastDescShiftY || force) {
+        this._lastDescShiftY = descShiftY;
+        this.domDescription.style.transform = `translate3d(0, ${descShiftY}px, 0)`;
+      }
+      if (
+        this.domDescription._splitted &&
+        this.domDescription._splitted.lines &&
+        (descRatio !== this._lastDescRatio || force)
+      ) {
+        this._lastDescRatio = descRatio;
+        const lines = this.domDescription._splitted.lines;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          if (line._updateAnimation) line._updateAnimation(descRatio);
+        }
+      }
+
+      this._lastDomSettledHidden = !isVisible;
     }
 
     const hideRatio = ease.cubicInOut(rawPortal);
@@ -1243,7 +1531,7 @@ class HomeRelayers extends Section {
         this.ctx,
         this.canvasSize.x,
         this.canvasSize.y,
-        settings.DPR,
+        getCanvas2DDpr(),
         ratio,
         null
       );
@@ -1260,6 +1548,16 @@ class HomePool extends Section {
     this.charArray = [];
     this.titleAnimation = null;
     this.animationsRatio = 0;
+    this._lastOutroTilt = NaN;
+    this._lastViewportH = NaN;
+    this._lastTitleIn = -1;
+    this._lastDescIn = -1;
+    this._lastCtaOpacity = -1;
+    this._lastCtaRise = NaN;
+    this._lastCtaTilt = NaN;
+    this._lastCtaPointerEvents = null;
+    this._lastCtaVisible = null;
+    this._lastDomSettledHidden = false;
   }
 
   preInit(domParent) {
@@ -1350,6 +1648,18 @@ class HomePool extends Section {
       this.domCta._width = ctaRect.width;
       this.domCta._height = ctaRect.height;
     }
+
+    this._lastOutroTilt = NaN;
+    this._lastViewportH = NaN;
+    this._lastTitleIn = -1;
+    this._lastDescIn = -1;
+    this._lastCtaOpacity = -1;
+    this._lastCtaRise = NaN;
+    this._lastCtaTilt = NaN;
+    this._lastCtaPointerEvents = null;
+    this._lastCtaVisible = null;
+    this._lastPinScreenY = NaN;
+    this._lastDomSettledHidden = false;
   }
 
   update(dt) {
@@ -1408,24 +1718,39 @@ class HomePool extends Section {
     );
     const isVisible = (titleIn > 0 || hasCtaResidual) && outroTilt < 1;
 
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
+    this._syncContentPin(isVisible, screenY);
 
-    const tiltY = (-outroTilt * properties.viewportHeight) / 5;
+    if (!isVisible && this._lastDomSettledHidden) return;
+
+    const vh = properties.viewportHeight;
+    const tiltY = (-outroTilt * vh) / 5;
     const tiltZ = -outroTilt * 300;
     const tiltDeg = outroTilt * -25;
 
-    this.domTitle.style.transform = `translate3d(0, ${tiltY}px, ${tiltZ}px) rotate3d(-1, 0, 0, ${tiltDeg}deg)`;
-    this.domTitle.style.opacity = String(1 - outroTilt);
-
-    for (let i = 0; i < this.charArray.length; i++) {
-      this.charArray[i]._updateAnimation(titleIn, 0);
+    if (outroTilt !== this._lastOutroTilt || vh !== this._lastViewportH) {
+      this._lastOutroTilt = outroTilt;
+      this._lastViewportH = vh;
+      const tiltTransform = `translate3d(0, ${tiltY}px, ${tiltZ}px) rotate3d(-1, 0, 0, ${tiltDeg}deg)`;
+      const invOpacity = outroTilt <= 0 ? '1' : outroTilt >= 1 ? '0' : String(1 - outroTilt);
+      this.domTitle.style.transform = tiltTransform;
+      this.domTitle.style.opacity = invOpacity;
+      this.domDescription.style.transform = tiltTransform;
+      this.domDescription.style.opacity = invOpacity;
     }
 
-    this.domDescription.style.transform = `translate3d(0, ${tiltY}px, ${tiltZ}px) rotate3d(-1, 0, 0, ${tiltDeg}deg)`;
-    this.domDescription.style.opacity = String(1 - outroTilt);
+    if (titleIn !== this._lastTitleIn) {
+      this._lastTitleIn = titleIn;
+      for (let i = 0; i < this.charArray.length; i++) {
+        this.charArray[i]._updateAnimation(titleIn, 0);
+      }
+    }
 
-    if (this.domDescription._splitted && this.domDescription._splitted.lines) {
+    if (
+      this.domDescription._splitted &&
+      this.domDescription._splitted.lines &&
+      descIn !== this._lastDescIn
+    ) {
+      this._lastDescIn = descIn;
       const lines = this.domDescription._splitted.lines;
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -1434,10 +1759,34 @@ class HomePool extends Section {
     }
 
     if (this.domCta) {
-      this.domCta.style.transform = `translateY(${tiltY}px) translate3d(0, ${ctaRise * 1.6}em, ${tiltZ}px) rotate3d(-1, 0, 0, ${ctaRise * 25 + tiltDeg}deg)`;
-      this.domCta.style.opacity = String(ctaFinalOpacity);
-      this.domCta.style.pointerEvents = ctaFinalOpacity > 0.2 ? 'auto' : 'none';
+      const isCtaVisible = ctaFinalOpacity > 0.002;
+      if (isCtaVisible !== this._lastCtaVisible) {
+        this._lastCtaVisible = isCtaVisible;
+        this.domCta.style.visibility = isCtaVisible ? 'visible' : 'hidden';
+      }
+      if (
+        isCtaVisible &&
+        (ctaRise !== this._lastCtaRise || outroTilt !== this._lastCtaTilt)
+      ) {
+        this._lastCtaRise = ctaRise;
+        this._lastCtaTilt = outroTilt;
+        this.domCta.style.transform = `translateY(${tiltY}px) translate3d(0, ${ctaRise * 1.6}em, ${tiltZ}px) rotate3d(-1, 0, 0, ${ctaRise * 25 + tiltDeg}deg)`;
+      }
+      const normCtaOpacity =
+        ctaFinalOpacity <= 0.002 ? 0 : ctaFinalOpacity >= 0.998 ? 1 : ctaFinalOpacity;
+      if (normCtaOpacity !== this._lastCtaOpacity) {
+        this._lastCtaOpacity = normCtaOpacity;
+        this.domCta.style.opacity =
+          normCtaOpacity === 0 ? '0' : normCtaOpacity === 1 ? '1' : String(normCtaOpacity);
+      }
+      const nextPointerEvents = ctaFinalOpacity > 0.2 ? 'auto' : 'none';
+      if (nextPointerEvents !== this._lastCtaPointerEvents) {
+        this._lastCtaPointerEvents = nextPointerEvents;
+        this.domCta.style.pointerEvents = nextPointerEvents;
+      }
     }
+
+    this._lastDomSettledHidden = !isVisible;
   }
 }
 
@@ -1451,6 +1800,9 @@ class HomeJoin extends Section {
     this.id = HomeJoin.id;
     this.showRatio = 0;
     this.mainRatio = 0;
+    this._lastMainRatio = -1;
+    this._lastPointerEvents = null;
+    this._lastButtonsVisible = null;
   }
 
   preInit(domParent) {
@@ -1488,7 +1840,9 @@ class HomeJoin extends Section {
 
   init() {}
 
-  resize() {}
+  resize() {
+    this._lastPinScreenY = NaN;
+  }
 
   update(dt) {
     if (!this.domContainer || !this.domContent) return;
@@ -1505,8 +1859,16 @@ class HomeJoin extends Section {
     const ratio = math.fit(this.mainRatio, 0, 1, 0, 1);
     const isVisible = showScreenOffset > 0 && ratio > 0.001;
 
-    this.domContent.style.transform = `translateY(${-screenY}px)`;
-    this.domContent.style.visibility = isVisible ? 'visible' : 'hidden';
+    this._syncContentPin(isVisible, screenY);
+
+    const joinHide = math.fit(showScreenOffset, 0, 0.95, 0, 1);
+    scene3.joinRatio = joinHide;
+    if (postprocessing.final) {
+      postprocessing.final.joinHideRatio = joinHide;
+    }
+
+    if (ratio === this._lastMainRatio) return;
+    this._lastMainRatio = ratio;
 
     const subRatio = math.fit(ratio, 0.15, 0.55, 0, 1);
     this.domSubtitle._animation.update(subRatio);
@@ -1518,10 +1880,19 @@ class HomeJoin extends Section {
 
     const buttonsRatio = math.fit(ratio, 0.58, 0.95, 0, 1);
     if (this.domButtonsWrapper) {
-      this.domButtonsWrapper.style.opacity = String(
-        math.fit(buttonsRatio, 0, 0.5, 0, 1)
-      );
-      this.domButtonsWrapper.style.transform = `scale(${math.fit(buttonsRatio, 0, 0.5, 0.88, 1)})`;
+      const wrapperOpacity = math.fit(buttonsRatio, 0, 0.5, 0, 1);
+      const isButtonsVisible = wrapperOpacity > 0.002;
+      if (isButtonsVisible !== this._lastButtonsVisible) {
+        this._lastButtonsVisible = isButtonsVisible;
+        this.domButtonsWrapper.style.visibility = isButtonsVisible
+          ? 'visible'
+          : 'hidden';
+      }
+      this.domButtonsWrapper.style.opacity =
+        wrapperOpacity <= 0.002 ? '0' : wrapperOpacity >= 0.998 ? '1' : String(wrapperOpacity);
+      if (isButtonsVisible) {
+        this.domButtonsWrapper.style.transform = `scale(${math.fit(buttonsRatio, 0, 0.5, 0.88, 1)})`;
+      }
     }
 
     const btnStaggerBase = math.fit(buttonsRatio, 0.25, 1, 0, 1);
@@ -1534,16 +1905,15 @@ class HomeJoin extends Section {
         0,
         1
       );
-      btn.style.opacity = String(btnVal);
+      btn.style.opacity =
+        btnVal <= 0.002 ? '0' : btnVal >= 0.998 ? '1' : String(btnVal);
       btn.style.transform = `translate3d(0, ${(1 - btnVal) * 16}px, 0)`;
     }
 
-    this.domContainer.style.pointerEvents = ratio > 0.25 ? 'auto' : 'none';
-
-    const joinHide = math.fit(showScreenOffset, 0, 0.95, 0, 1);
-    scene3.joinRatio = joinHide;
-    if (postprocessing.final) {
-      postprocessing.final.joinHideRatio = joinHide;
+    const nextPointerEvents = ratio > 0.25 ? 'auto' : 'none';
+    if (nextPointerEvents !== this._lastPointerEvents) {
+      this._lastPointerEvents = nextPointerEvents;
+      this.domContainer.style.pointerEvents = nextPointerEvents;
     }
   }
 }
@@ -1568,6 +1938,8 @@ class HomePage extends Page {
     this.transitionCtx = null;
     this.isCanvasVisible = false;
     this.transitionRatio = -1;
+    this._lastRelayersHide = -1;
+    this._lastJoinHide = -1;
   }
 
   preInit(domContainer) {
@@ -1606,10 +1978,13 @@ class HomePage extends Page {
     }
 
     if (this.transitionCanvas) {
-      this.transitionCanvas.width = Math.max(1, Math.round(width * settings.DPR));
-      this.transitionCanvas.height = Math.max(1, Math.round(height * settings.DPR));
+      const dpr = getCanvas2DDpr();
+      this.transitionCanvas.width = Math.max(1, Math.round(width * dpr));
+      this.transitionCanvas.height = Math.max(1, Math.round(height * dpr));
     }
     this.transitionRatio = -1;
+    this._lastRelayersHide = -1;
+    this._lastJoinHide = -1;
   }
 
   update(dt) {
@@ -1636,14 +2011,21 @@ class HomePage extends Page {
     if (!this.isCanvasVisible) return;
 
     const activeRatio = isRelayersActive ? relayersHideRatio : 1 - joinHideRatio;
-    if (activeRatio === this.transitionRatio) return;
+    if (
+      relayersHideRatio === this._lastRelayersHide &&
+      joinHideRatio === this._lastJoinHide
+    ) {
+      return;
+    }
+    this._lastRelayersHide = relayersHideRatio;
+    this._lastJoinHide = joinHideRatio;
     this.transitionRatio = activeRatio;
 
     drawTransitionDiamond(
       this.transitionCtx,
       properties.viewportWidth,
       properties.viewportHeight,
-      settings.DPR,
+      getCanvas2DDpr(),
       relayersHideRatio,
       joinHideRatio
     );

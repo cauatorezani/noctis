@@ -356,6 +356,14 @@ class FboHelper {
     this._debugMesh = null;
     this._debugMaterial = null;
     this._sizeCache = new Vector2();
+    this._clearColorCache = new Color();
+    this._colorStatePool = [
+      { autoClear: true, autoClearColor: true, autoClearStencil: true, autoClearDepth: true, clearColor: 0, clearAlpha: 1 },
+      { autoClear: true, autoClearColor: true, autoClearStencil: true, autoClearDepth: true, clearColor: 0, clearAlpha: 1 },
+      { autoClear: true, autoClearColor: true, autoClearStencil: true, autoClearDepth: true, clearColor: 0, clearAlpha: 1 },
+      { autoClear: true, autoClearColor: true, autoClearStencil: true, autoClearDepth: true, clearColor: 0, clearAlpha: 1 }
+    ];
+    this._colorStatePoolIndex = 0;
   }
 
   init(renderer, floatType = settings.RENDER_TARGET_FLOAT_TYPE) {
@@ -447,24 +455,24 @@ out highp vec4 pc_fragColor;
     this._debugScene.add(this._debugMesh);
   }
 
-  copy(texture, target = null) {
+  copy(texture, target = null, keepTarget = false) {
     if (!this.copyMaterial) return;
     this.copyMaterial.uniforms.u_texture.value = texture && texture.isWebGLRenderTarget ? texture.texture : texture;
-    this.render(this.copyMaterial, target);
+    this.render(this.copyMaterial, target, keepTarget);
   }
 
-  uvCopy(texture, target = null) {
+  uvCopy(texture, target = null, keepTarget = false) {
     if (!this.uvCopyMaterial) return;
     this.uvCopyMaterial.uniforms.u_texture.value = texture && texture.isWebGLRenderTarget ? texture.texture : texture;
-    this.render(this.uvCopyMaterial, target);
+    this.render(this.uvCopyMaterial, target, keepTarget);
   }
 
-  render(material, target = null) {
+  render(material, target = null, keepTarget = false) {
     if (!this._tri || !this.renderer || !this._scene || !this._camera) return;
     this._tri.material = material;
     this.renderer.setRenderTarget(target || null);
     this.renderer.render(this._scene, this._camera);
-    if (target) {
+    if (target && !keepTarget) {
       this.renderer.setRenderTarget(null);
     }
   }
@@ -521,33 +529,31 @@ out highp vec4 pc_fragColor;
     return out;
   }
 
-  clearColor(r, g, b, a, target = null) {
+  clearColor(r, g, b, a, target = null, keepTarget = false) {
     if (!this.clearMaterial) return;
     this.clearMaterial.uniforms.u_color.value.set(r, g, b, a);
-    this.render(this.clearMaterial, target);
+    this.render(this.clearMaterial, target, keepTarget);
   }
 
-  getColorState() {
+  getColorState(out = null) {
+    const state = out || this._colorStatePool[this._colorStatePoolIndex++ & 3];
     if (!this.renderer) {
-      return {
-        autoClear: true,
-        autoClearColor: true,
-        autoClearStencil: true,
-        autoClearDepth: true,
-        clearColor: 0,
-        clearAlpha: 1
-      };
+      state.autoClear = true;
+      state.autoClearColor = true;
+      state.autoClearStencil = true;
+      state.autoClearDepth = true;
+      state.clearColor = 0;
+      state.clearAlpha = 1;
+      return state;
     }
-    const col = new Color();
-    this.renderer.getClearColor(col);
-    return {
-      autoClear: this.renderer.autoClear,
-      autoClearColor: this.renderer.autoClearColor,
-      autoClearStencil: this.renderer.autoClearStencil,
-      autoClearDepth: this.renderer.autoClearDepth,
-      clearColor: col.getHex(),
-      clearAlpha: this.renderer.getClearAlpha()
-    };
+    this.renderer.getClearColor(this._clearColorCache);
+    state.autoClear = this.renderer.autoClear;
+    state.autoClearColor = this.renderer.autoClearColor;
+    state.autoClearStencil = this.renderer.autoClearStencil;
+    state.autoClearDepth = this.renderer.autoClearDepth;
+    state.clearColor = this._clearColorCache.getHex();
+    state.clearAlpha = this.renderer.getClearAlpha();
+    return state;
   }
 
   setColorState(state) {
@@ -795,7 +801,7 @@ class Blur {
 
     this.material.uniforms.u_texture.value = fromRT.texture || fromRT;
     this.material.uniforms.u_delta.value.set((radius / w) * stepScale, 0);
-    fboHelper.render(this.material, cacheRT);
+    fboHelper.render(this.material, cacheRT, true);
 
     this.material.uniforms.u_texture.value = cacheRT.texture || cacheRT;
     this.material.uniforms.u_delta.value.set(0, (radius / h) * stepScale);

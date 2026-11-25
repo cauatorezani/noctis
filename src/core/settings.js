@@ -42,10 +42,16 @@ export const browser = {
   isSupportMSAA: !isIOS
 };
 
+const defaultDpr = Math.min(
+  isMobile ? 1.25 : 1.5,
+  typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+);
+const defaultMaxPixels = isMobile ? 1280 * 720 : 2240 * 1260;
+
 export const settings = {
-  DPR: Math.min(1.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1),
+  DPR: Math.min(2, Math.max(0.5, Number(queryValue('dpr', defaultDpr)) || defaultDpr)),
   USE_WEBGL2: Boolean(queryValue('webgl2', true)),
-  MAX_PIXEL_COUNT: 2560 * 1440,
+  MAX_PIXEL_COUNT: Math.max(320 * 240, Number(queryValue('maxpixels', defaultMaxPixels)) || defaultMaxPixels),
   USE_PIXEL_LIMIT: Boolean(queryValue('pixellimit', true)),
   UP_SCALE: Number(queryValue('upscale', 1)) || 1,
   RENDER_TARGET_FLOAT_TYPE: HalfFloatType,

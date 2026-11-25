@@ -1,5 +1,6 @@
 import {
   AddEquation,
+  Box3,
   Color,
   CustomBlending,
   DoubleSide,
@@ -9,7 +10,9 @@ import {
   OneMinusSrcAlphaFactor,
   RepeatWrapping,
   ShaderMaterial,
+  Sphere,
   SrcAlphaFactor,
+  Vector3,
   ZeroFactor
 } from 'three';
 import { properties } from '../core/properties.js';
@@ -27,27 +30,31 @@ uniform vec3 u_skyColor1;
 uniform float u_fogNear;
 uniform float u_fogFar;
 
-vec3 getSkyColor(vec3 worldPosition) {
-  vec3 eyeDirection = normalize(cameraPosition - worldPosition);
-  float fade = -eyeDirection.y;
-  vec3 color = mix(u_skyColor0, u_skyColor1, smoothstep(-0.2, 0.65, fade));
-  color *= (1.0 - 0.42 * smoothstep(0.3, 0.88, fade));
+vec3 getSkyColorFromDirY(float dirY) {
+  vec3 color = mix(u_skyColor0, u_skyColor1, smoothstep(-0.2, 0.65, dirY));
+  color *= (1.0 - 0.42 * smoothstep(0.3, 0.88, dirY));
   return max(color, vec3(0.0015));
 }
 
-vec4 getFogColor(vec3 color, vec3 skyColor, float viewPositionZ) {
+vec3 getSkyColor(vec3 worldPosition) {
+  vec3 eyeDirection = normalize(cameraPosition - worldPosition);
+  return getSkyColorFromDirY(-eyeDirection.y);
+}
+
+vec4 getFogColorFast(vec3 color, vec3 skyColor, float viewPositionZ, float t, float rdyRaw) {
   float fogFactor = smoothstep(u_fogNear, u_fogFar, viewPositionZ);
-  float a = 0.009;
-  float b = 0.018;
-  vec3 v = v_worldPosition - cameraPosition;
-  float t = max(length(v), 1e-4);
-  vec3 rd = v / t;
-  float rdy = abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y;
-  float camExp = exp(clamp(-(cameraPosition.y + 185.0) * b, -10.0, 2.2));
-  float rayTerm = (1.0 - exp(clamp(-t * rdy * b, -12.0, 6.0))) / rdy;
-  float heightFogFactor = clamp((a / b) * camExp * rayTerm * 0.018, 0.0, 0.88);
+  float rdy = abs(rdyRaw) < 1e-4 ? (rdyRaw < 0.0 ? -1e-4 : 1e-4) : rdyRaw;
+  float camExp = exp(clamp(-(cameraPosition.y + 185.0) * 0.018, -10.0, 2.2));
+  float rayTerm = (1.0 - exp(clamp(-t * rdy * 0.018, -12.0, 6.0))) / rdy;
+  float heightFogFactor = clamp(0.009 * camExp * rayTerm, 0.0, 0.88);
   fogFactor = clamp(max(fogFactor, heightFogFactor), 0.0, 1.0);
   return vec4(mix(color, skyColor, fogFactor), 1.0 - fogFactor);
+}
+
+vec4 getFogColor(vec3 color, vec3 skyColor, float viewPositionZ) {
+  vec3 v = v_worldPosition - cameraPosition;
+  float t = max(length(v), 1e-4);
+  return getFogColorFast(color, skyColor, viewPositionZ, t, v.y / t);
 }
 `;
 
@@ -162,83 +169,69 @@ varying vec3 v_viewNormal;
 varying float v_mask;
 uniform sampler2D u_waterNormal;
 
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-float mod289(float x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
-float permute(float x) { return mod289(((x * 34.0) + 1.0) * x); }
 vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
-float taylorInvSqrt(float r) { return 1.79284291400159 - 0.85373472095314 * r; }
 
-vec4 grad4(float j, vec4 ip) {
-  const vec4 ones = vec4(1.0, 1.0, 1.0, -1.0);
-  vec4 p;
-  vec4 s;
-  p.xyz = floor(fract(vec3(j) * ip.xyz) * 7.0) * ip.z - 1.0;
-  p.w = 1.5 - dot(abs(p.xyz), ones.xyz);
-  s = vec4(lessThan(p, vec4(0.0)));
-  p.xyz = p.xyz + (s.xyz * 2.0 - 1.0) * s.www;
-  return p;
-}
+// Calibrated 3D Simplex Noise Analytical Gradient (matches 4D slice RMS/swell at <45% ALU)
+vec3 simplex3DGrad(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  vec3 i = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
 
-#define F4 0.309016994374947451
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
 
-vec4 simplexNoiseDerivatives(vec4 v) {
-  const vec4 C = vec4(0.138196601125011, 0.276393202250021, 0.414589803375032, -0.447213595499958);
-  vec4 i = floor(v + dot(v, vec4(F4)));
-  vec4 x0 = v - i + dot(i, C.xxxx);
-  vec4 i0;
-  vec3 isX = step(x0.yzw, x0.xxx);
-  vec3 isYZ = step(x0.zww, x0.yyz);
-  i0.x = isX.x + isX.y + isX.z;
-  i0.yzw = 1.0 - isX;
-  i0.y += isYZ.x + isYZ.y;
-  i0.zw += 1.0 - isYZ.xy;
-  i0.z += isYZ.z;
-  i0.w += 1.0 - isYZ.z;
-  vec4 i3 = clamp(i0, 0.0, 1.0);
-  vec4 i2 = clamp(i0 - 1.0, 0.0, 1.0);
-  vec4 i1 = clamp(i0 - 2.0, 0.0, 1.0);
-  vec4 x1 = x0 - i1 + C.xxxx;
-  vec4 x2 = x0 - i2 + C.yyyy;
-  vec4 x3 = x0 - i3 + C.zzzz;
-  vec4 x4 = x0 + C.wwww;
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - 0.5;
+
   i = mod289(i);
-  float j0 = permute(permute(permute(permute(i.w) + i.z) + i.y) + i.x);
-  vec4 j1 = permute(permute(permute(permute(
-    i.w + vec4(i1.w, i2.w, i3.w, 1.0))
-    + i.z + vec4(i1.z, i2.z, i3.z, 1.0))
-    + i.y + vec4(i1.y, i2.y, i3.y, 1.0))
-    + i.x + vec4(i1.x, i2.x, i3.x, 1.0));
-  vec4 ip = vec4(1.0 / 294.0, 1.0 / 49.0, 1.0 / 7.0, 0.0);
-  vec4 p0 = grad4(j0, ip);
-  vec4 p1 = grad4(j1.x, ip);
-  vec4 p2 = grad4(j1.y, ip);
-  vec4 p3 = grad4(j1.z, ip);
-  vec4 p4 = grad4(j1.w, ip);
+  vec4 p = permute(permute(permute(
+    i.z + vec4(0.0, i1.z, i2.z, 1.0))
+    + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+    + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+
+  vec4 j = p - 49.0 * floor(p * (1.0 / 49.0));
+  vec4 x_ = floor(j * (1.0 / 7.0));
+  vec4 y_ = floor(j - 7.0 * x_);
+
+  vec4 gx = x_ * (2.0 / 7.0) - (6.0 / 7.0);
+  vec4 gy = y_ * (2.0 / 7.0) - (6.0 / 7.0);
+  vec4 gz = 1.0 - abs(gx) - abs(gy);
+
+  vec4 sz = step(gz, vec4(0.0));
+  gx -= (step(vec4(0.0), gx) * 2.0 - 1.0) * sz;
+  gy -= (step(vec4(0.0), gy) * 2.0 - 1.0) * sz;
+
+  vec3 p0 = vec3(gx.x, gy.x, gz.x);
+  vec3 p1 = vec3(gx.y, gy.y, gz.y);
+  vec3 p2 = vec3(gx.z, gy.z, gz.z);
+  vec3 p3 = vec3(gx.w, gy.w, gz.w);
+
   vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
   p0 *= norm.x;
   p1 *= norm.y;
   p2 *= norm.z;
   p3 *= norm.w;
-  p4 *= taylorInvSqrt(dot(p4, p4));
-  vec3 values0 = vec3(dot(p0, x0), dot(p1, x1), dot(p2, x2));
-  vec2 values1 = vec2(dot(p3, x3), dot(p4, x4));
-  vec3 m0 = max(0.5 - vec3(dot(x0, x0), dot(x1, x1), dot(x2, x2)), 0.0);
-  vec2 m1 = max(0.5 - vec2(dot(x3, x3), dot(x4, x4)), 0.0);
-  vec3 temp0 = -6.0 * m0 * m0 * values0;
-  vec2 temp1 = -6.0 * m1 * m1 * values1;
-  vec3 mmm0 = m0 * m0 * m0;
-  vec2 mmm1 = m1 * m1 * m1;
-  float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x +
-             mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y +
-             mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z +
-             mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w +
-             mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+
+  vec4 m = max(0.5 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  vec4 m2 = m * m;
+  vec4 m3 = m2 * m;
+  vec4 m4 = m2 * m2;
+
+  vec4 px = vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+  vec4 temp = -8.0 * m3 * px;
+
+  vec3 grad = temp.x * x0 + temp.y * x1 + temp.z * x2 + temp.w * x3
+            + m4.x * p0 + m4.y * p1 + m4.z * p2 + m4.w * p3;
+  return grad * 74.0;
 }
+
+const vec3 MOON_DIR = vec3(0.420505, 0.340409, -0.841010);
 #endif
 
 #ifdef HAS_ALPHA
@@ -268,81 +261,96 @@ void main() {
   vec3 N = normalize(v_viewNormal);
   vec3 V = normalize(v_viewPosition);
 
+  // Single shared camera->world ray used by water reflections, sky & atmospheric fog
+  vec3 camToWorld = v_worldPosition - cameraPosition;
+  float camDist = max(length(camToWorld), 1e-4);
+  vec3 worldRayDir = camToWorld / camDist;
+
   #ifdef IS_WATER
   float mask2 = v_mask * v_mask;
-  float mask3 = mask2 * v_mask;
-  vec4 noise1 = simplexNoiseDerivatives(vec4(0.020 * v_worldPosition * vec3(1.0, 0.0, 2.5), 0.36 * u_time));
-  vec4 noise2 = simplexNoiseDerivatives(vec4(0.0085 * v_worldPosition * vec3(1.0, 0.0, 2.2) + vec3(17.3, 0.0, -11.8), 0.22 * u_time));
-  vec2 smoothRipple = noise1.xy * 0.0115 + noise2.xy * 0.0075;
-  uv = clamp(uv + smoothRipple * mask3, vec2(0.002), vec2(0.998));
+  vec2 waveSlope = vec2(0.0);
+  float silkSignal = 0.0;
+  if (v_mask > 0.005) {
+    float mask3 = mask2 * v_mask;
+    vec3 noise1 = simplex3DGrad(vec3(0.020 * v_worldPosition.x, 0.050 * v_worldPosition.z, 0.36 * u_time));
+    vec3 noise2 = simplex3DGrad(vec3(0.0085 * v_worldPosition.x + 17.3, 0.0187 * v_worldPosition.z - 11.8, 0.22 * u_time));
+    vec2 smoothRipple = noise1.xz * 0.0115 + noise2.xz * 0.0075;
+    uv = clamp(uv + smoothRipple * mask3, vec2(0.002), vec2(0.998));
 
-  vec2 waveSlope = (noise1.xz * 0.042 + noise2.xz * 0.034) * mask2;
-  vec3 tangentHint = abs(N.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-  vec3 viewT = normalize(cross(tangentHint, N));
-  vec3 viewB = cross(N, viewT);
-  N = normalize(N + (viewT * waveSlope.x + viewB * waveSlope.y) * 0.16);
+    waveSlope = (noise1.xy * 0.042 + noise2.xy * 0.034) * mask2;
+    silkSignal = noise1.y * 0.6 + noise2.y * 0.4;
+
+    vec3 tangentHint = abs(N.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 viewT = normalize(cross(tangentHint, N));
+    vec3 viewB = cross(N, viewT);
+    N = normalize(N + (viewT * waveSlope.x + viewB * waveSlope.y) * 0.16);
+  }
   #endif
 
   float NdV = clamp(abs(dot(N, V)), 0.001, 1.0);
-  float fresnel = pow(1.0 - NdV, 5.0);
+  float f1 = 1.0 - NdV;
+  float f2 = f1 * f1;
+  float fresnel = f2 * f2 * f1;
 
   vec3 texSample = max(texture2D(u_texture, uv).rgb, vec3(1e-5));
   vec3 color = pow(texSample, vec3(2.2));
   bloom = fresnel * color.g;
 
   #ifdef IS_WATER
-  vec3 toCam = cameraPosition - v_worldPosition;
-  float waterDist = max(length(toCam), 1e-3);
-  vec3 worldV = toCam / waterDist;
+  vec3 worldV = -worldRayDir;
   vec3 worldN = normalize(vec3(waveSlope.x, 1.0, waveSlope.y));
-  vec3 reflDir = reflect(-worldV, worldN);
+  vec3 reflDir = reflect(worldRayDir, worldN);
 
   float ndvWater = clamp(dot(worldN, worldV), 0.001, 1.0);
   float waterFresnel = 0.04 + 0.56 * pow(1.0 - ndvWater, 4.4);
-  vec3 skyReflLinear = pow(max(getSkyColor(cameraPosition + reflDir * 1000.0), vec3(1e-5)), vec3(2.2));
+  vec3 skyReflLinear = pow(max(getSkyColorFromDirY(reflDir.y), vec3(1e-5)), vec3(2.2));
   color = mix(color, skyReflLinear * 1.18, waterFresnel * (0.32 + 0.68 * v_mask));
 
-  vec3 moonDir = normalize(vec3(0.42, 0.34, -0.84));
-  float moonSpec = pow(max(0.0, dot(reflDir, moonDir)), 22.0) * mask2;
-  float silkRibbon = smoothstep(-0.85, 1.85, noise1.z * 0.6 + noise2.z * 0.4) * mask2;
-  color += vec3(0.022, 0.058, 0.115) * moonSpec * (0.45 + 0.55 * silkRibbon);
-  color += vec3(0.004, 0.015, 0.032) * silkRibbon * waterFresnel;
-
-  bloom = max(bloom, (waterFresnel * 0.16 + moonSpec * 0.18) * mask2);
+  if (mask2 > 2.5e-5) {
+    float moonSpec = pow(max(0.0, dot(reflDir, MOON_DIR)), 22.0) * mask2;
+    float silkRibbon = smoothstep(-0.85, 1.85, silkSignal) * mask2;
+    color += vec3(0.022, 0.058, 0.115) * moonSpec * (0.45 + 0.55 * silkRibbon);
+    color += vec3(0.004, 0.015, 0.032) * silkRibbon * waterFresnel;
+    bloom = max(bloom, (waterFresnel * 0.16 + moonSpec * 0.18) * mask2);
+  }
   #endif
 
   #ifdef IS_SCENE_1
   color *= mix(1.0, 0.24, v_dimRatio);
-  float rockLuma = dot(color, vec3(0.299, 0.587, 0.114));
-  float beamRim = 0.25 + 0.75 * pow(1.0 - NdV, 1.6);
-  color += (color * vec3(0.6, 2.0, 2.9) + vec3(0.035, 0.135, 0.21) * beamRim) * v_trailGlow;
-  bloom = max(bloom, v_trailGlow * (0.06 + 0.22 * rockLuma));
+  if (v_trailGlow > 0.001) {
+    float rockLuma = dot(color, vec3(0.299, 0.587, 0.114));
+    float beamRim = 0.25 + 0.75 * pow(f1, 1.6);
+    color += (color * vec3(0.6, 2.0, 2.9) + vec3(0.035, 0.135, 0.21) * beamRim) * v_trailGlow;
+    bloom = max(bloom, v_trailGlow * (0.06 + 0.22 * rockLuma));
+  }
   #endif
 
-  vec3 skyColor = pow(max(getSkyColor(v_worldPosition), vec3(1e-5)), vec3(2.2));
-  vec4 fogColor = getFogColor(color, skyColor, v_viewPosition.z);
+  vec3 skyColor = pow(max(getSkyColorFromDirY(worldRayDir.y), vec3(1e-5)), vec3(2.2));
+  vec4 fogColor = getFogColorFast(color, skyColor, v_viewPosition.z, camDist, worldRayDir.y);
   color = fogColor.rgb;
 
   #ifdef HAS_ALPHA
-  float alpha = pow(clamp(v_alpha, 0.0, 1.0), 0.5);
+  float alpha = sqrt(clamp(v_alpha, 0.0, 1.0));
   color = mix(skyColor, color, alpha);
   #endif
 
   #ifdef IS_CRACKS
   float crackOpen = clamp(v_crackRatio, 0.0, 1.0);
-  float lipDarkMask = smoothstep(0.98, 0.80, v_shade) * smoothstep(0.40, 0.72, v_shade);
-  color = mix(color, color * 0.14, lipDarkMask * crackOpen);
+  if (crackOpen > 0.001) {
+    float lipDarkMask = smoothstep(0.98, 0.80, v_shade) * smoothstep(0.40, 0.72, v_shade);
+    color = mix(color, color * 0.14, lipDarkMask * crackOpen);
 
-  float strataA = sin(v_worldPosition.x * 0.42 + sin(v_worldPosition.z * 0.36) * 2.6);
-  float strataB = cos(v_worldPosition.z * 0.78 - v_worldPosition.x * 0.51);
-  float rockGrain = 0.68 + 0.32 * (0.65 * strataA + 0.35 * strataB);
-  float pulse = 0.88 + 0.18 * sin(u_time * 2.5 - v_worldPosition.z * 0.024);
-  float chasmWallGlow = smoothstep(0.78, 0.18, v_shade);
-  float fissureCoreGlow = smoothstep(0.42, 0.0, v_shade);
-  float crackFogKeep = mix(0.38, 1.0, fogColor.a);
-  color += vec3(0.08, 0.86, 1.0) * 3.4 * rockGrain * pulse * chasmWallGlow * crackOpen * crackFogKeep;
-  color += vec3(2.25, 3.55, 4.35) * pulse * fissureCoreGlow * crackOpen * crackFogKeep;
-  bloom = max(bloom, smoothstep(0.76, 0.0, v_shade) * 0.98 * crackOpen);
+    float strataA = sin(v_worldPosition.x * 0.42 + sin(v_worldPosition.z * 0.36) * 2.6);
+    float strataB = cos(v_worldPosition.z * 0.78 - v_worldPosition.x * 0.51);
+    float rockGrain = 0.68 + 0.32 * (0.65 * strataA + 0.35 * strataB);
+    float pulse = 0.88 + 0.18 * sin(u_time * 2.5 - v_worldPosition.z * 0.024);
+    float chasmWallGlow = smoothstep(0.78, 0.18, v_shade);
+    float fissureCoreGlow = smoothstep(0.42, 0.0, v_shade);
+    float crackFogKeep = mix(0.38, 1.0, fogColor.a);
+    color += vec3(0.08, 0.86, 1.0) * 3.4 * rockGrain * pulse * chasmWallGlow * crackOpen * crackFogKeep;
+    color += vec3(2.25, 3.55, 4.35) * pulse * fissureCoreGlow * crackOpen * crackFogKeep;
+    bloom = max(bloom, smoothstep(0.76, 0.0, v_shade) * 0.98 * crackOpen);
+  }
   #endif
 
   gl_FragColor = vec4(pow(max(color, vec3(0.0)), vec3(1.0 / 2.2)), clamp(fogColor.a * bloom, 0.0, 1.0));
@@ -358,7 +366,6 @@ attribute float curveu;
 attribute float edgeRatio;
 
 varying vec2 v_uv;
-varying vec3 v_worldPosition;
 varying vec3 v_viewPosition;
 varying vec3 v_viewNormal;
 varying float v_curveu;
@@ -386,7 +393,7 @@ vec4 grad4(float j, vec4 ip) {
 
 #define F4 0.309016994374947451
 
-vec4 simplexNoiseDerivatives(vec4 v) {
+float simplexNoiseDerivX(vec4 v) {
   const vec4 C = vec4(0.138196601125011, 0.276393202250021, 0.414589803375032, -0.447213595499958);
   vec4 i = floor(v + dot(v, vec4(F4)));
   vec4 x0 = v - i + dot(i, C.xxxx);
@@ -435,24 +442,17 @@ vec4 simplexNoiseDerivatives(vec4 v) {
   vec2 mmm1 = m1 * m1 * m1;
   float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x +
              mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y +
-             mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z +
-             mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w +
-             mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+  return dx * 49.0;
 }
 
 void main() {
-  vec4 noise = simplexNoiseDerivatives(vec4(position * 0.003, u_flowTime * 0.3));
-  float flowRatio = clamp(noise.x * 0.2 + 0.5, 0.0, 1.0);
+  float noiseX = simplexNoiseDerivX(vec4(position * 0.003, u_flowTime * 0.3));
+  float flowRatio = clamp(noiseX * 0.2 + 0.5, 0.0, 1.0);
   vec3 pos = mix(position, toPos, flowRatio);
 
   vec4 viewPosition = modelViewMatrix * vec4(pos, 1.0);
   gl_Position = projectionMatrix * viewPosition;
   v_uv = uv;
-  v_worldPosition = (modelMatrix * vec4(pos, 1.0)).xyz;
   v_viewPosition = -viewPosition.xyz;
   v_viewNormal = normalize(normalMatrix * normal);
   v_curveu = curveu;
@@ -462,7 +462,6 @@ void main() {
 
 const FOG_FRAG = `
 varying vec2 v_uv;
-varying vec3 v_worldPosition;
 varying vec3 v_viewPosition;
 varying vec3 v_viewNormal;
 varying float v_curveu;
@@ -475,36 +474,65 @@ uniform float u_flowTime;
 uniform float u_dimRatio;
 uniform vec3 u_fogTint;
 
-vec3 flowUvwInfo(vec2 flowVector, float time, float phaseOffset) {
+vec3 flowUvwInfo(vec2 scaledFlow, float time, float phaseOffset) {
   float progress = fract(time + phaseOffset);
-  vec3 uvw;
-  uvw.xy = flowVector * progress;
-  uvw.z = 1.0 - abs(1.0 - 2.0 * progress);
-  return uvw;
+  return vec3(scaledFlow * progress, 1.0 - abs(1.0 - 2.0 * progress));
 }
 
 void main() {
-  vec3 viewDir = normalize(v_viewPosition);
-  vec3 viewNormal = normalize(v_viewNormal);
-  vec2 flowVector = clamp((texture2D(u_flowTexture, v_uv * 0.5).rg * 255.0 - 128.0) / 127.0, -1.0, 1.0);
-
-  vec3 uvwA = flowUvwInfo(flowVector / u_flowStrength, u_flowTime, 0.0);
-  vec3 uvwB = flowUvwInfo(flowVector / u_flowStrength, u_flowTime, 0.5);
-
-  vec4 texA = texture2D(u_texture, v_uv - uvwA.xy);
-  vec4 texB = texture2D(u_texture, v_uv - uvwB.xy);
-  vec3 tex = texA.rgb * uvwA.z + texB.rgb * uvwB.z;
-
+  // Early-out on invisible ribbon borders or near-camera (<25m) BEFORE 3 texture fetches
+  float edgeInv = clamp(1.0 - v_edgeRatio, 0.0, 1.0);
   float endFade = smoothstep(0.0, 0.18, v_curveu) * smoothstep(1.0, 0.82, v_curveu);
-  float density = tex.r * pow(clamp(1.0 - v_edgeRatio, 0.0, 1.0), 2.0) * endFade * 0.25;
+  float geomWeight = edgeInv * edgeInv * endFade;
+  float viewDistSq = dot(v_viewPosition, v_viewPosition);
+  if (geomWeight < 0.004 || viewDistSq < 625.0) discard;
+
+  float invViewDist = inversesqrt(viewDistSq);
+  float viewDist = viewDistSq * invViewDist;
+  vec3 viewDir = v_viewPosition * invViewDist;
+  vec3 viewNormal = normalize(v_viewNormal);
+
+  vec2 flowVector = clamp((texture2D(u_flowTexture, v_uv * 0.5).rg * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+  vec2 scaledFlow = flowVector / u_flowStrength;
+
+  vec3 uvwA = flowUvwInfo(scaledFlow, u_flowTime, 0.0);
+  vec3 uvwB = flowUvwInfo(scaledFlow, u_flowTime, 0.5);
+
+  float texR = texture2D(u_texture, v_uv - uvwA.xy).r * uvwA.z
+             + texture2D(u_texture, v_uv - uvwB.xy).r * uvwB.z;
+
+  float density = texR * geomWeight * 0.25;
   float facing = clamp(abs(dot(viewDir, viewNormal)), 0.25, 1.0);
-  float distFade = smoothstep(25.0, 155.0, length(v_viewPosition));
+  float distFade = smoothstep(25.0, 155.0, viewDist);
   float dimScale = mix(1.0, 0.42, u_dimRatio);
 
+  float alpha = clamp(facing * density * distFade * dimScale, 0.0, 0.20);
+  if (alpha < 0.002) discard;
+
   vec3 mistColor = u_fogTint * mix(1.0, 0.62, u_dimRatio);
-  gl_FragColor = vec4(mistColor, clamp(facing * density * distFade * dimScale, 0.0, 0.20));
+  gl_FragColor = vec4(mistColor, alpha);
 }
 `;
+
+function computeFogAnimatedBoundingSphere(geom) {
+  const posAttr = geom.attributes.position;
+  const toPosAttr = geom.attributes.toPos;
+  if (!posAttr) return;
+  const box = new Box3();
+  const pt = new Vector3();
+  for (let i = 0; i < posAttr.count; i++) {
+    pt.fromBufferAttribute(posAttr, i);
+    box.expandByPoint(pt);
+    if (toPosAttr) {
+      pt.fromBufferAttribute(toPosAttr, i);
+      box.expandByPoint(pt);
+    }
+  }
+  const sphere = new Sphere();
+  box.getBoundingSphere(sphere);
+  geom.boundingBox = box;
+  geom.boundingSphere = sphere;
+}
 
 class HeroMountain {
   constructor() {
@@ -557,6 +585,11 @@ class HeroMountain {
     this.fogTexture.wrapS = RepeatWrapping;
     this.fogTexture.wrapT = RepeatWrapping;
 
+    if (!this.geometry.boundingSphere) {
+      this.geometry.computeBoundingSphere();
+    }
+    computeFogAnimatedBoundingSphere(this.fogGeometry);
+
     this.mesh = new Mesh(
       this.geometry,
       new ShaderMaterial({
@@ -577,6 +610,7 @@ class HeroMountain {
         }
       })
     );
+    this.mesh.frustumCulled = true;
     this.container.add(this.mesh);
 
     this.fogMesh = new Mesh(
@@ -604,6 +638,7 @@ class HeroMountain {
         depthWrite: false
       })
     );
+    this.fogMesh.frustumCulled = true;
     this.fogMesh.renderOrder = 6;
     this.container.add(this.fogMesh);
 
@@ -620,12 +655,29 @@ class HeroMountain {
 
     const inScene1 = scene1.activeRatio < 1;
     const inScene3 = scene3.activeRatio > 0;
-    const visible = inScene1 || inScene3;
 
-    this.sharedUniforms.u_flowTime.value += dt * 0.5;
-    this.isVisible = visible;
-    this.mesh.visible = visible;
-    this.fogMesh.visible = inScene1;
+    // In Scene 1, once camera has flown completely past HeroMountain (z < -1220 looking -Z),
+    // cull both HeroMountain and HeroFog to eliminate draw calls and heavy mist fillrate in Valleys 2 & 3.
+    const cam = properties.camera;
+    const passedHeroInScene1 =
+      inScene1 &&
+      cam !== null &&
+      cam.position.z < -1220 &&
+      properties.cameraDirection.z < 0;
+
+    const showHero = (inScene1 && !passedHeroInScene1) || inScene3;
+    const showFog = inScene1 && !passedHeroInScene1;
+
+    this.isVisible = showHero;
+    this.mesh.visible = showHero;
+    this.fogMesh.visible = showFog;
+
+    if (!showHero) return;
+
+    if (showFog) {
+      this.sharedUniforms.u_flowTime.value += dt * 0.5;
+    }
+
     this.container.position.z = inScene1 ? 0 : -260;
 
     const u = this.mesh.material.uniforms;

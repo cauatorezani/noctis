@@ -423,10 +423,27 @@ class SplitType {
   }
 }
 
+const BLUR_STEPS = 50;
+const BLUR_MAX_EM = 0.25;
+const BLUR_STRINGS = new Array(BLUR_STEPS + 1);
+BLUR_STRINGS[0] = 'none';
+for (let i = 1; i <= BLUR_STEPS; i++) {
+  BLUR_STRINGS[i] = `blur(${((i / BLUR_STEPS) * BLUR_MAX_EM).toFixed(3)}em)`;
+}
+
+const OPACITY_STEPS = 200;
+const OPACITY_STRINGS = new Array(OPACITY_STEPS + 1);
+for (let i = 0; i <= OPACITY_STEPS; i++) {
+  OPACITY_STRINGS[i] = i === 0 ? '0' : i === OPACITY_STEPS ? '1' : String(i / OPACITY_STEPS);
+}
+
 class TextBlurAnimation {
   constructor(domElement) {
     this.domElement = domElement;
     this.prevRatio = -1;
+    this._lastVisibility = null;
+    this._lastOpacityStep = -1;
+    this._lastBlurStep = -1;
     this.update(0, true);
   }
 
@@ -435,22 +452,52 @@ class TextBlurAnimation {
     if (this.prevRatio === ratio && !force) return;
 
     this.prevRatio = ratio;
-    const el = this.domElement;
+    const style = this.domElement.style;
 
-    if (ratio >= 1) {
-      el.style.opacity = '1';
-      el.style.filter = 'none';
+    if (ratio <= 0.002) {
+      if (force || this._lastVisibility !== 'hidden') {
+        this._lastVisibility = 'hidden';
+        style.visibility = 'hidden';
+      }
+      if (force || this._lastOpacityStep !== 0) {
+        this._lastOpacityStep = 0;
+        style.opacity = '0';
+      }
+      if (force || this._lastBlurStep !== 0) {
+        this._lastBlurStep = 0;
+        style.filter = 'none';
+      }
       return;
     }
 
-    if (ratio <= 0) {
-      el.style.opacity = '0';
-      el.style.filter = 'blur(0.25em)';
+    if (force || this._lastVisibility !== 'visible') {
+      this._lastVisibility = 'visible';
+      style.visibility = 'visible';
+    }
+
+    if (ratio >= 0.995) {
+      if (force || this._lastOpacityStep !== OPACITY_STEPS) {
+        this._lastOpacityStep = OPACITY_STEPS;
+        style.opacity = '1';
+      }
+      if (force || this._lastBlurStep !== 0) {
+        this._lastBlurStep = 0;
+        style.filter = 'none';
+      }
       return;
     }
 
-    el.style.opacity = String(ratio);
-    el.style.filter = `blur(${(1 - ratio) * 0.25}em)`;
+    const opacityStep = Math.round(ratio * OPACITY_STEPS);
+    if (force || this._lastOpacityStep !== opacityStep) {
+      this._lastOpacityStep = opacityStep;
+      style.opacity = OPACITY_STRINGS[opacityStep];
+    }
+
+    const blurStep = Math.round((1 - ratio) * BLUR_STEPS);
+    if (force || this._lastBlurStep !== blurStep) {
+      this._lastBlurStep = blurStep;
+      style.filter = BLUR_STRINGS[blurStep];
+    }
   }
 }
 

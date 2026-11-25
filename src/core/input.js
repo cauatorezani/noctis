@@ -7,6 +7,15 @@ const PIXEL_STEP = 10;
 const LINE_HEIGHT = 40;
 const PAGE_HEIGHT = 800;
 
+const _wheelOut = { spinX: 0, spinY: 0, pixelX: 0, pixelY: 0 };
+const _syntheticTouch = {
+  clientX: 0,
+  clientY: 0,
+  target: null,
+  button: 0,
+  originalEvent: null
+};
+
 function normalizeWheel(event) {
   let spinX = 0;
   let spinY = 0;
@@ -41,7 +50,11 @@ function normalizeWheel(event) {
   if (pixelX && !spinX) spinX = pixelX < 1 ? -1 : 1;
   if (pixelY && !spinY) spinY = pixelY < 1 ? -1 : 1;
 
-  return { spinX, spinY, pixelX, pixelY };
+  _wheelOut.spinX = spinX;
+  _wheelOut.spinY = spinY;
+  _wheelOut.pixelX = pixelX;
+  _wheelOut.pixelY = pixelY;
+  return _wheelOut;
 }
 
 class Input {
@@ -60,7 +73,9 @@ class Input {
     this.hasClicked = false;
     this.hasMoved = false;
     this.hadMoved = false;
+    this.movedThisFrame = false;
     this.justClicked = false;
+    this._hasInitializedPointer = false;
 
     this.mouseXY = new Vector2(0, 0);
     this._prevMouseXY = new Vector2(0, 0);
@@ -118,6 +133,7 @@ class Input {
     const docEl = document.documentElement;
     docEl.addEventListener('mousedown', this._onDown.bind(this), { passive: true });
     docEl.addEventListener('touchstart', this._getTouchBound(this, this._onDown), { passive: true });
+    docEl.addEventListener('mouseenter', this._onEnter.bind(this), { passive: true });
     docEl.addEventListener('mousemove', this._onMove.bind(this), { passive: true });
     docEl.addEventListener('touchmove', this._getTouchBound(this, this._onMove, true), { passive: false });
     docEl.addEventListener('mouseup', this._onUp.bind(this), { passive: true });
@@ -174,10 +190,27 @@ class Input {
     this.prevMouseXY.copy(this.mouseXY);
     this.prevMousePixelXY.copy(this.mousePixelXY);
     this.hadMoved = this.hasMoved;
-    this.hasMoved = false;
+    this.movedThisFrame = false;
     this.wasDown = this.isDown;
     this.justClicked = false;
     this.isWheelScrolling = false;
+  }
+
+  _syncPointerWithoutDelta(event) {
+    this._getInputXY(event, this.mouseXY);
+    this._getInputPixelXY(event, this.mousePixelXY);
+    this._prevMouseXY.copy(this.mouseXY);
+    this.prevMouseXY.copy(this.mouseXY);
+    this._prevMousePixelXY.copy(this.mousePixelXY);
+    this.prevMousePixelXY.copy(this.mousePixelXY);
+    this.deltaXY.set(0, 0);
+    this.deltaPixelXY.set(0, 0);
+    this._hasInitializedPointer = true;
+  }
+
+  _onEnter(event) {
+    if (!event) return;
+    this._syncPointerWithoutDelta(event);
   }
 
   _onWheel(event) {
@@ -207,7 +240,10 @@ class Input {
     this._getInputXY(event, this.downXY);
     this._getInputPixelXY(event, this.downPixelXY);
     this._prevMouseXY.copy(this.downXY);
+    this.prevMouseXY.copy(this.downXY);
     this._prevMousePixelXY.copy(this.downPixelXY);
+    this.prevMousePixelXY.copy(this.downPixelXY);
+    this._hasInitializedPointer = true;
     this.deltaXY.set(0, 0);
     this.deltaPixelXY.set(0, 0);
     this._getInputXY(event, this.mouseXY);
@@ -224,6 +260,17 @@ class Input {
 
   _onMove(event) {
     if (event.button === 2 || event.button === 1) return;
+
+    if (!this._hasInitializedPointer) {
+      this._syncPointerWithoutDelta(event);
+      for (const key in this.easedMouseDynamics) {
+        this.easedMouseDynamics[key].reset(this.mouseXY);
+      }
+      this._setThroughElementsByEvent(event, this.currThroughElems);
+      this.onMoved.dispatch(event);
+      return;
+    }
+
     this._getInputXY(event, this.mouseXY);
     this._getInputPixelXY(event, this.mousePixelXY);
 
@@ -231,7 +278,11 @@ class Input {
     this.deltaPixelXY.copy(this.mousePixelXY).sub(this._prevMousePixelXY);
     this._prevMouseXY.copy(this.mouseXY);
     this._prevMousePixelXY.copy(this.mousePixelXY);
-    this.hasMoved = this.deltaXY.lengthSq() > 0;
+
+    if (this.deltaXY.lengthSq() > 0) {
+      this.hasMoved = true;
+      this.movedThisFrame = true;
+    }
 
     if (this.isDown) {
       this.deltaDownXY.copy(this.mouseXY).sub(this.downXY);
@@ -305,14 +356,12 @@ class Input {
       }
       const touch = (event.changedTouches && event.changedTouches[0]) || (event.touches && event.touches[0]);
       if (!touch) return;
-      const synthetic = {
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-        target: event.target,
-        button: 0,
-        originalEvent: event
-      };
-      handler.call(ctx, synthetic);
+      _syntheticTouch.clientX = touch.clientX;
+      _syntheticTouch.clientY = touch.clientY;
+      _syntheticTouch.target = event.target;
+      _syntheticTouch.button = 0;
+      _syntheticTouch.originalEvent = event;
+      handler.call(ctx, _syntheticTouch);
     };
   }
 

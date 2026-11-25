@@ -21,7 +21,6 @@ const HEIGHT = WIDTH * 6;
 // Scene 2 — Cross-Tile Dual-Phase River Flowmap & Moonlit Night Pine Canyon
 // ============================================================================
 const SCENE2_TERRAIN_VERT = `
-varying vec2 v_uv;
 varying vec3 v_worldPosition;
 varying vec3 v_worldNormal;
 
@@ -29,7 +28,6 @@ void main() {
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   v_worldPosition = worldPosition.xyz;
   v_worldNormal = normalize(mat3(modelMatrix) * normal);
-  v_uv = uv;
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
 }
 `;
@@ -46,74 +44,95 @@ uniform vec2 u_size;
 uniform float u_tileIndex;
 uniform vec3 u_trailMaskMixer;
 
-varying vec2 v_uv;
 varying vec3 v_worldPosition;
 varying vec3 v_worldNormal;
+
+const vec3 MOON_DIR = vec3(0.519896, 0.719856, 0.459908);
 
 vec3 sampleCrossTile(vec2 shiftedFullUv) {
   float u = clamp(shiftedFullUv.x, 0.001, 0.999);
   float localV = shiftedFullUv.y * 6.0 - (5.0 - u_tileIndex);
-  vec3 sampled = vec3(0.0);
   if (localV > 1.0) {
-    sampled = texture2D(u_texturePrev, vec2(u, clamp(localV - 1.0, 0.001, 0.999))).rgb;
+    return texture2D(u_texturePrev, vec2(u, clamp(localV - 1.0, 0.001, 0.999))).rgb;
   } else if (localV < 0.0) {
-    sampled = texture2D(u_textureNext, vec2(u, clamp(localV + 1.0, 0.001, 0.999))).rgb;
-  } else {
-    sampled = texture2D(u_texture, vec2(u, clamp(localV, 0.001, 0.999))).rgb;
+    return texture2D(u_textureNext, vec2(u, clamp(localV + 1.0, 0.001, 0.999))).rgb;
   }
-  return sampled;
+  return texture2D(u_texture, vec2(u, clamp(localV, 0.001, 0.999))).rgb;
 }
 
 void main() {
   // Full canyon UV: x maps to Z [-125..125], y maps to X [-750..750]
-  vec2 fullUv = vec2(v_worldPosition.z, v_worldPosition.x) / u_size + 0.5;
-  fullUv = clamp(fullUv, vec2(0.001), vec2(0.999));
-
-  // Decode RG flow vector around neutral 128/255 so banks & 3D pines remain crisp and stationary
-  vec2 rawFlow = texture2D(u_flowTexture, fullUv).rg;
-  vec2 flowDir = (rawFlow - (128.0 / 255.0)) * 2.0;
-  float flowMag = length(flowDir);
+  vec2 fullUv = clamp(vec2(v_worldPosition.z, v_worldPosition.x) / u_size + 0.5, vec2(0.001), vec2(0.999));
 
   // Elevate mask: 3D Night Pine crowns sit above canyon terrace (y > -1.5) and stay un-warped
   float riverSurfaceMask = 1.0 - smoothstep(-6.0, 1.5, v_worldPosition.y);
-  vec2 flowOffset = flowDir * (u_flowStrength / u_size) * riverSurfaceMask;
+  float riverChannel = 0.0;
+  float flowLerp = 0.0;
+  vec3 sampledTex;
 
-  // Dual-phase flowmap advection (zero pulsing reset)
-  float phase0 = fract(u_flowTime * 0.14);
-  float phase1 = fract(u_flowTime * 0.14 + 0.5);
-  float flowLerp = abs(phase0 * 2.0 - 1.0);
+  if (riverSurfaceMask > 0.002) {
+    // Decode RG flow vector around neutral 128/255 so banks & 3D pines remain crisp and stationary
+    vec2 rawFlow = texture2D(u_flowTexture, fullUv).rg;
+    vec2 flowDir = (rawFlow - (128.0 / 255.0)) * 2.0;
+    float flowMagSq = dot(flowDir, flowDir);
+    vec2 flowOffset = flowDir * (u_flowStrength / u_size) * riverSurfaceMask;
 
-  vec3 tex0 = sampleCrossTile(fullUv - flowOffset * phase0);
-  vec3 tex1 = sampleCrossTile(fullUv - flowOffset * phase1);
-  vec3 baseLinear = pow(mix(tex0, tex1, flowLerp), vec3(2.2));
+    if (flowMagSq > 1e-5) {
+      float flowMag = sqrt(flowMagSq);
+      riverChannel = smoothstep(0.06, 0.55, flowMag) * riverSurfaceMask;
+
+      // Dual-phase flowmap advection (zero pulsing reset)
+      float phase0 = fract(u_flowTime * 0.14);
+      float phase1 = fract(phase0 + 0.5);
+      flowLerp = abs(phase0 * 2.0 - 1.0);
+
+      vec3 tex0 = sampleCrossTile(fullUv - flowOffset * phase0);
+      vec3 tex1 = sampleCrossTile(fullUv - flowOffset * phase1);
+      sampledTex = mix(tex0, tex1, flowLerp);
+    } else {
+      float localV = clamp(fullUv.y * 6.0 - (5.0 - u_tileIndex), 0.001, 0.999);
+      sampledTex = texture2D(u_texture, vec2(fullUv.x, localV)).rgb;
+    }
+  } else {
+    // Fast single-tap path for rocky canyon walls & forested terraces (~75% of pixels)
+    float localV = clamp(fullUv.y * 6.0 - (5.0 - u_tileIndex), 0.001, 0.999);
+    sampledTex = texture2D(u_texture, vec2(fullUv.x, localV)).rgb;
+  }
+
+  vec3 baseLinear = pow(sampledTex, vec3(2.2));
 
   // Moonlit 3D relief shading for the merged Night Pine crowns & rocky canyon terraces
   vec3 N = normalize(v_worldNormal);
-  vec3 moonDir = normalize(vec3(0.52, 0.72, 0.46));
-  float ndl = clamp(dot(N, moonDir), 0.0, 1.0);
+  float ndl = clamp(dot(N, MOON_DIR), 0.0, 1.0);
   float canopyHeight = smoothstep(-2.0, 14.0, v_worldPosition.y);
-  float slopeFacet = 1.0 - clamp(N.y, 0.0, 1.0);
-
-  // Frosty silver-blue moonlight on 3D pine needles + deep obsidian shadow on leeward side
-  vec3 pineMoonTint = vec3(0.30, 0.48, 0.78) * pow(ndl, 1.35) * (0.45 + 0.95 * slopeFacet);
-  baseLinear = mix(baseLinear, baseLinear * (0.55 + 0.75 * ndl) + pineMoonTint * 0.36, canopyHeight * 0.85);
+  if (canopyHeight > 0.001) {
+    float slopeFacet = 1.0 - clamp(N.y, 0.0, 1.0);
+    // Frosty silver-blue moonlight on 3D pine needles + deep obsidian shadow on leeward side
+    vec3 pineMoonTint = vec3(0.30, 0.48, 0.78) * pow(ndl, 1.35) * (0.45 + 0.95 * slopeFacet);
+    baseLinear = mix(baseLinear, baseLinear * (0.55 + 0.75 * ndl) + pineMoonTint * 0.36, canopyHeight * 0.85);
+  }
 
   // Subterranean bioluminescent river shimmer & active RGB trail zones (Raízes / Correntes / Vagalumes)
-  vec3 maskRGB = texture2D(u_trailMaskTexture, fullUv).rgb;
-  vec3 zoneWeights = maskRGB * u_trailMaskMixer;
+  float zoneIntensity = 0.0;
+  if (dot(u_trailMaskMixer, u_trailMaskMixer) > 1e-6) {
+    vec3 maskRGB = texture2D(u_trailMaskTexture, fullUv).rgb;
+    vec3 zoneWeights = maskRGB * u_trailMaskMixer;
 
-  vec3 zoneColor =
-    zoneWeights.x * vec3(0.18, 0.86, 1.00) +
-    zoneWeights.y * vec3(0.24, 1.00, 0.74) +
-    zoneWeights.z * vec3(0.60, 0.44, 1.00);
+    vec3 zoneColor =
+      zoneWeights.x * vec3(0.18, 0.86, 1.00) +
+      zoneWeights.y * vec3(0.24, 1.00, 0.74) +
+      zoneWeights.z * vec3(0.60, 0.44, 1.00);
 
-  float zoneIntensity = clamp(zoneWeights.x + zoneWeights.y + zoneWeights.z, 0.0, 1.35);
-  float riverChannel = smoothstep(0.06, 0.55, flowMag) * riverSurfaceMask;
+    zoneIntensity = clamp(zoneWeights.x + zoneWeights.y + zoneWeights.z, 0.0, 1.35);
 
-  // Bioluminescent energy veins surge through the water & illuminate adjacent pine roots/banks
-  float currentBoost = 0.55 + 1.15 * riverChannel;
-  baseLinear += zoneColor * currentBoost * (0.42 + 0.58 * baseLinear.b * 2.5);
-  baseLinear += vec3(0.06, 0.26, 0.38) * riverChannel * (0.35 + 0.65 * (1.0 - flowLerp * (1.0 - flowLerp) * 2.0));
+    // Bioluminescent energy veins surge through the water & illuminate adjacent pine roots/banks
+    float currentBoost = 0.55 + 1.15 * riverChannel;
+    baseLinear += zoneColor * currentBoost * (0.42 + 0.58 * baseLinear.b * 2.5);
+  }
+
+  if (riverChannel > 0.001) {
+    baseLinear += vec3(0.06, 0.26, 0.38) * riverChannel * (0.35 + 0.65 * (1.0 - flowLerp * (1.0 - flowLerp) * 2.0));
+  }
 
   // Vignette darkening along outer canyon Z edges so top-down scroll blends into midnight void
   float edgeVignette = smoothstep(126.0, 88.0, abs(v_worldPosition.z));
@@ -142,95 +161,42 @@ uniform float u_width;
 varying vec2 v_uv;
 varying float v_dist;
 varying float v_side;
-varying vec4 v_noises;
 
-vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-float mod289(float x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
-float permute(float x) { return mod289(((x * 34.0) + 1.0) * x); }
-vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
-float taylorInvSqrt(float r) { return 1.79284291400159 - 0.85373472095314 * r; }
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec2 mod289(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec3 permute(vec3 x) { return mod289(((x * 34.0) + 1.0) * x); }
 
-vec4 grad4(float j, vec4 ip) {
-  const vec4 ones = vec4(1.0, 1.0, 1.0, -1.0);
-  vec4 p, s;
-  p.xyz = floor(fract(vec3(j) * ip.xyz) * 7.0) * ip.z - 1.0;
-  p.w = 1.5 - dot(abs(p.xyz), ones.xyz);
-  s = vec4(lessThan(p, vec4(0.0)));
-  p.xyz = p.xyz + (s.xyz * 2.0 - 1.0) * s.www;
-  return p;
-}
-
-#define F4 0.309016994374947451
-
-vec4 simplexNoiseDerivatives(vec4 v) {
-  const vec4 C = vec4(
-    0.138196601125011,
-    0.276393202250021,
-    0.414589803375032,
-   -0.447213595499958
-  );
-  vec4 i = floor(v + dot(v, vec4(F4)));
-  vec4 x0 = v - i + dot(i, C.xxxx);
-  vec4 i0;
-  vec3 isX = step(x0.yzw, x0.xxx);
-  vec3 isYZ = step(x0.zww, x0.yyz);
-  i0.x = isX.x + isX.y + isX.z;
-  i0.yzw = 1.0 - isX;
-  i0.y += isYZ.x + isYZ.y;
-  i0.zw += 1.0 - isYZ.xy;
-  i0.z += isYZ.z;
-  i0.w += 1.0 - isYZ.z;
-  vec4 i3 = clamp(i0, 0.0, 1.0);
-  vec4 i2 = clamp(i0 - 1.0, 0.0, 1.0);
-  vec4 i1 = clamp(i0 - 2.0, 0.0, 1.0);
-  vec4 x1 = x0 - i1 + C.xxxx;
-  vec4 x2 = x0 - i2 + C.yyyy;
-  vec4 x3 = x0 - i3 + C.zzzz;
-  vec4 x4 = x0 + C.wwww;
+float snoise2D(vec2 v) {
+  const vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
+  vec2 i = floor(v + dot(v, C.yy));
+  vec2 x0 = v - i + dot(i, C.xx);
+  vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+  vec4 x12 = x0.xyxy + C.xxzz;
+  x12.xy -= i1;
   i = mod289(i);
-  float j0 = permute(permute(permute(permute(i.w) + i.z) + i.y) + i.x);
-  vec4 j1 = permute(permute(permute(permute(
-    i.w + vec4(i1.w, i2.w, i3.w, 1.0))
-    + i.z + vec4(i1.z, i2.z, i3.z, 1.0))
-    + i.y + vec4(i1.y, i2.y, i3.y, 1.0))
-    + i.x + vec4(i1.x, i2.x, i3.x, 1.0));
-  vec4 ip = vec4(1.0 / 294.0, 1.0 / 49.0, 1.0 / 7.0, 0.0);
-  vec4 p0 = grad4(j0, ip);
-  vec4 p1 = grad4(j1.x, ip);
-  vec4 p2 = grad4(j1.y, ip);
-  vec4 p3 = grad4(j1.z, ip);
-  vec4 p4 = grad4(j1.w, ip);
-  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
-  p0 *= norm.x;
-  p1 *= norm.y;
-  p2 *= norm.z;
-  p3 *= norm.w;
-  p4 *= taylorInvSqrt(dot(p4, p4));
-  vec3 values0 = vec3(dot(p0, x0), dot(p1, x1), dot(p2, x2));
-  vec2 values1 = vec2(dot(p3, x3), dot(p4, x4));
-  vec3 m0 = max(0.5 - vec3(dot(x0, x0), dot(x1, x1), dot(x2, x2)), 0.0);
-  vec2 m1 = max(0.5 - vec2(dot(x3, x3), dot(x4, x4)), 0.0);
-  vec3 temp0 = -6.0 * m0 * m0 * values0;
-  vec2 temp1 = -6.0 * m1 * m1 * values1;
-  vec3 mmm0 = m0 * m0 * m0;
-  vec2 mmm1 = m1 * m1 * m1;
-  float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x + mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y + mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z + mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w + mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+  vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+  vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
+  m = m * m;
+  m = m * m;
+  vec3 x = 2.0 * fract(p * C.www) - 1.0;
+  vec3 h = abs(x) - 0.5;
+  vec3 ox = floor(x + 0.5);
+  vec3 a0 = x - ox;
+  m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+  vec3 g;
+  g.x = a0.x * x0.x + h.x * x0.y;
+  g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+  return 130.0 * dot(m, g);
 }
 
 void main() {
   vec3 pos = position;
-  vec4 noises = simplexNoiseDerivatives(vec4(u_index * 3.0, dist * 0.01 - u_time * 2.0, 0.0, 0.0));
-  pos += offset * u_width * (1.0 + noises.x * 0.15);
+  float n = snoise2D(vec2(u_index * 3.0, dist * 0.01 - u_time * 2.0));
+  pos += offset * u_width * (1.0 + n * 0.18);
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
   v_uv = vec2(side * 0.5 + 0.5, dist / u_width);
   v_dist = dist;
   v_side = side;
-  v_noises = noises;
 }
 `;
 
@@ -245,29 +211,29 @@ uniform vec3 u_color;
 varying vec2 v_uv;
 varying float v_dist;
 varying float v_side;
-varying vec4 v_noises;
 
 float linearStep(float edge0, float edge1, float x) {
   return clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
 }
 
 void main() {
-  vec2 smokeUv = v_uv;
-  float sideS = 1.0 - abs(v_side);
+  float sideS = clamp(1.0 - abs(v_side), 0.0, 1.0);
   float fadeOpacity =
     linearStep(0.0, u_fadeLength, v_dist) *
     linearStep(u_length, u_length - u_fadeLength, v_dist);
 
-  float smokeColorR = texture2D(u_smokeTexture, smokeUv * vec2(1.0, 0.015) + vec2(0.0, u_time * -0.10)).r;
-  float smokeColorG = texture2D(u_smokeTexture, smokeUv * vec2(1.0, 0.015) + vec2(0.0, u_time * -0.05)).g;
-  float smokeColorB = texture2D(u_smokeTexture, smokeUv * vec2(1.0, 0.015) + vec2(0.0, u_time * -0.075)).b;
+  float s2 = linearStep(0.5, 1.0, sideS);
+  float s2_2 = s2 * s2;
+  float coreProfile = (sideS * sideS) * 0.5 + (s2_2 * s2_2) * 0.5;
+  float weight = fadeOpacity * coreProfile * u_opacity;
+  if (weight < 0.002) discard;
 
-  float coreProfile =
-    pow(linearStep(0.0, 1.0, sideS), 2.0) * 0.5 +
-    pow(linearStep(0.5, 1.0, sideS), 4.0) * 0.5;
+  vec2 baseUv = v_uv * vec2(1.0, 0.015);
+  float smokeColorR = texture2D(u_smokeTexture, baseUv + vec2(0.0, u_time * -0.10)).r;
+  float smokeColorG = texture2D(u_smokeTexture, baseUv + vec2(0.0, u_time * -0.05)).g;
+  float smokeColorB = texture2D(u_smokeTexture, baseUv + vec2(0.0, u_time * -0.075)).b;
 
-  float smoke = (smokeColorR + smokeColorG + smokeColorB) * 0.5 * coreProfile;
-  float alpha = smoke * fadeOpacity * u_opacity;
+  float alpha = (smokeColorR + smokeColorG + smokeColorB) * 0.5 * weight;
   gl_FragColor = vec4(u_color, alpha);
 }
 `;
@@ -365,6 +331,13 @@ class Scene2 {
       const distArray = trailGeom.attributes.dist.array;
       const totalLength = distArray[distArray.length - 1] || 340;
 
+      if (!trailGeom.boundingSphere) {
+        trailGeom.computeBoundingSphere();
+      }
+      if (trailGeom.boundingSphere) {
+        trailGeom.boundingSphere.radius += 26;
+      }
+
       const ribbonMesh = new Mesh(
         trailGeom,
         new ShaderMaterial({
@@ -391,7 +364,8 @@ class Scene2 {
           blendDstAlpha: OneFactor
         })
       );
-      ribbonMesh.frustumCulled = false;
+      ribbonMesh.frustumCulled = true;
+      ribbonMesh.visible = false;
       ribbonMesh.renderOrder = 2;
       this.trails[i].mesh = ribbonMesh;
       this.container.add(ribbonMesh);
@@ -411,7 +385,11 @@ class Scene2 {
     for (let i = 0; i < this.trails.length; i++) {
       const trail = this.trails[i];
       if (trail.mesh) {
-        trail.mesh.material.uniforms.u_opacity.value = trail.activeRatio;
+        const active = trail.activeRatio > 0.001;
+        trail.mesh.visible = active;
+        if (active) {
+          trail.mesh.material.uniforms.u_opacity.value = trail.activeRatio;
+        }
       }
     }
 

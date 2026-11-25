@@ -2,10 +2,13 @@ import { settings } from '../core/settings.js';
 import { properties } from '../core/properties.js';
 
 const RING_BUFFER_SIZE = 120;
-const ADAPTIVE_WINDOW_FRAMES = 90;
-const ADAPTIVE_MIN_FPS_THRESHOLD = 42;
-const ADAPTIVE_START_TIME_GATE = 4.0;
-const ADAPTIVE_COOLDOWN_FRAMES = 60;
+const ADAPTIVE_WINDOW_FRAMES = 45;
+const ADAPTIVE_MIN_FPS_THRESHOLD = 52;
+const ADAPTIVE_RECOVERY_FPS_THRESHOLD = 58;
+const ADAPTIVE_RECOVERY_WINDOWS_REQUIRED = 3;
+const ADAPTIVE_START_TIME_GATE = 2.0;
+const ADAPTIVE_COOLDOWN_FRAMES = 45;
+const ADAPTIVE_RECOVERY_COOLDOWN_FRAMES = 90;
 
 const MIN_VALID_FRAME_MS = 0.1;
 const MAX_VALID_FRAME_MS = 250.0;
@@ -13,7 +16,7 @@ const DROPPED_FRAME_THRESHOLD_MS = 20.0;
 const LONG_FRAME_THRESHOLD_MS = 50.0;
 const BUDGET_60HZ_MS = 16.67;
 
-const QUALITY_STEPS = new Float32Array([1.0, 1.25, 1.5]);
+const QUALITY_STEPS = new Float32Array([1.0, 1.15, 1.25, 1.4]);
 
 const GLSL_ERROR_PATTERN =
   /\bERROR\b|error\s+C\d+|syntax\s+error|undeclared\s+identifier|no\s+matching\s+overloaded|cannot\s+convert|type\s+mismatch|link\s+failed/i;
@@ -58,7 +61,7 @@ class PerfMonitor {
     this._longFrames = 0;
     this._occludedFrames = 0;
 
-    // Adaptive Quality Guard primitive state (90-frame rolling evaluation)
+    // Adaptive Quality Guard primitive state (fast 45-frame step-down + hysteresis recovery)
     this.adaptiveEnabled = true;
     this._guardWindowFrames = 0;
     this._guardWindowTimeMs = 0;
@@ -66,6 +69,10 @@ class PerfMonitor {
     this._lastWindowAvgFps = 0;
     this._qualityAdjustments = 0;
     this._lastQualityChangeTime = -1;
+    this._recoveryStableWindows = 0;
+    this._recoveryRequiredWindows = ADAPTIVE_RECOVERY_WINDOWS_REQUIRED;
+    this._lastStepUpTime = -1;
+    this._baselineScale = Math.max(1.0, this._ensureValidUpScale());
 
     // Cached primitive snapshots from WebGLRenderer.info
     this._renderer = null;
@@ -325,7 +332,26 @@ class PerfMonitor {
       this._guardWindowTimeMs = 0;
 
       if (windowAvgFps < ADAPTIVE_MIN_FPS_THRESHOLD) {
+        this._recoveryStableWindows = 0;
+        const nowTime = properties.startTime || properties.time || 0;
+        if (this._lastStepUpTime >= 0 && nowTime - this._lastStepUpTime < 8.0) {
+          // Anti-oscillation backoff if stepping up quickly caused a drop
+          this._recoveryRequiredWindows = Math.min(10, this._recoveryRequiredWindows + 2);
+        }
         this._stepDownQuality(windowAvgFps);
+      } else if (windowAvgFps >= ADAPTIVE_RECOVERY_FPS_THRESHOLD) {
+        const currentScale = this._ensureValidUpScale();
+        if (currentScale > this._baselineScale + 1e-4) {
+          this._recoveryStableWindows++;
+          if (this._recoveryStableWindows >= this._recoveryRequiredWindows) {
+            this._recoveryStableWindows = 0;
+            this._stepUpQuality(windowAvgFps);
+          }
+        } else {
+          this._recoveryStableWindows = 0;
+        }
+      } else {
+        this._recoveryStableWindows = 0;
       }
     }
   }
@@ -343,15 +369,40 @@ class PerfMonitor {
     }
 
     if (nextScale <= currentScale + 1e-4) {
-      // Already at maximum UP_SCALE budget floor (1.5)
+      // Already at maximum UP_SCALE budget floor (1.4)
       this._guardCooldownFrames = ADAPTIVE_COOLDOWN_FRAMES;
       return;
     }
 
-    this._applyQualityScale(nextScale, true, measuredAvgFps);
+    this._applyQualityScale(nextScale, true, measuredAvgFps, ADAPTIVE_COOLDOWN_FRAMES);
   }
 
-  _applyQualityScale(targetScale, isAutomatic, measuredAvgFps = 0) {
+  _stepUpQuality(measuredAvgFps) {
+    const currentScale = this._ensureValidUpScale();
+    let nextScale = this._baselineScale;
+
+    for (let i = QUALITY_STEPS.length - 1; i >= 0; i--) {
+      const candidate = QUALITY_STEPS[i];
+      if (candidate < currentScale - 1e-4) {
+        nextScale = Math.max(this._baselineScale, candidate);
+        break;
+      }
+    }
+
+    if (nextScale >= currentScale - 1e-4) {
+      return;
+    }
+
+    this._lastStepUpTime = properties.startTime || properties.time || 0;
+    this._applyQualityScale(nextScale, true, measuredAvgFps, ADAPTIVE_RECOVERY_COOLDOWN_FRAMES);
+  }
+
+  _applyQualityScale(
+    targetScale,
+    isAutomatic,
+    measuredAvgFps = 0,
+    cooldownFrames = ADAPTIVE_COOLDOWN_FRAMES
+  ) {
     const prevScale = this._ensureValidUpScale();
     const clampedScale = Math.min(3.0, Math.max(0.5, Number(targetScale) || 1.0));
     const roundedScale = roundMetric(clampedScale, 3);
@@ -359,7 +410,13 @@ class PerfMonitor {
     settings.UP_SCALE = roundedScale;
     this._guardWindowFrames = 0;
     this._guardWindowTimeMs = 0;
-    this._guardCooldownFrames = ADAPTIVE_COOLDOWN_FRAMES;
+    this._recoveryStableWindows = 0;
+    this._guardCooldownFrames = cooldownFrames;
+
+    if (!isAutomatic) {
+      this._baselineScale = Math.max(1.0, roundedScale);
+      this._recoveryRequiredWindows = ADAPTIVE_RECOVERY_WINDOWS_REQUIRED;
+    }
 
     if (Math.abs(roundedScale - prevScale) > 1e-4) {
       if (isAutomatic) {
@@ -667,9 +724,11 @@ class PerfMonitor {
       },
       quality: {
         upScale,
+        baselineScale: this._baselineScale,
         dpr: settings.DPR,
         adaptiveEnabled: this.adaptiveEnabled,
         minFpsThreshold: ADAPTIVE_MIN_FPS_THRESHOLD,
+        recoveryFpsThreshold: ADAPTIVE_RECOVERY_FPS_THRESHOLD,
         windowFrames: ADAPTIVE_WINDOW_FRAMES,
         qualityAdjustments: this._qualityAdjustments,
         lastQualityChangeTime: roundMetric(
@@ -713,6 +772,9 @@ class PerfMonitor {
     this._guardWindowTimeMs = 0;
     this._guardCooldownFrames = 0;
     this._lastWindowAvgFps = 0;
+    this._recoveryStableWindows = 0;
+    this._recoveryRequiredWindows = ADAPTIVE_RECOVERY_WINDOWS_REQUIRED;
+    this._lastStepUpTime = -1;
 
     return {
       ok: true,

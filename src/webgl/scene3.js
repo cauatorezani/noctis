@@ -1,6 +1,7 @@
 import {
   AdditiveBlending,
   BackSide,
+  Box3,
   Color,
   InstancedBufferAttribute,
   InstancedBufferGeometry,
@@ -8,7 +9,9 @@ import {
   Object3D,
   PlaneGeometry,
   ShaderMaterial,
-  SphereGeometry
+  Sphere,
+  SphereGeometry,
+  Vector3
 } from 'three';
 import { browser } from '../core/settings.js';
 import { properties } from '../core/properties.js';
@@ -24,6 +27,20 @@ import {
   TERRAIN_FRAG,
   TERRAIN_VERT
 } from './scene1.js';
+
+function computeInstancedBoundingSphere(positions, count, padding) {
+  const box = new Box3();
+  const pt = new Vector3();
+  for (let i = 0; i < count; i++) {
+    const o = i * 3;
+    pt.set(positions[o], positions[o + 1], positions[o + 2]);
+    box.expandByPoint(pt);
+  }
+  const sphere = new Sphere();
+  box.getBoundingSphere(sphere);
+  sphere.radius += padding;
+  return sphere;
+}
 
 function createSeededRand(seed) {
   let s = seed >>> 0;
@@ -111,6 +128,9 @@ class Scene3Clouds {
     geom.setAttribute('a_instancePos', new InstancedBufferAttribute(positions, 3));
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rands, 3));
 
+    const cloudScale = browser.isMobile ? 300 : 500;
+    geom.boundingSphere = computeInstancedBoundingSphere(positions, count, cloudScale * 0.8 + 80);
+
     this.mesh = new Mesh(
       geom,
       new ShaderMaterial({
@@ -121,7 +141,7 @@ class Scene3Clouds {
           u_texture1: { value: textures[1] },
           u_texture2: { value: textures[2] },
           u_time: properties.sharedUniforms.u_time,
-          u_scale: { value: browser.isMobile ? 300 : 500 },
+          u_scale: { value: cloudScale },
           ...this.sharedUniforms
         },
         transparent: true,
@@ -129,7 +149,7 @@ class Scene3Clouds {
         blending: AdditiveBlending
       })
     );
-    this.mesh.frustumCulled = false;
+    this.mesh.frustumCulled = true;
     this.mesh.renderOrder = 2;
     this.container.add(this.mesh);
     properties.initCallFuncList.push(this.mesh);
@@ -139,7 +159,7 @@ class Scene3Clouds {
 
   update(_dt) {
     this.sharedUniforms.u_alpha.value = this.opacity;
-    this.container.visible = this.isVisible;
+    this.container.visible = this.isVisible && this.opacity > 0.001;
   }
 }
 
@@ -195,6 +215,7 @@ class Scene3Particles {
 
     geom.setAttribute('a_instancePos', new InstancedBufferAttribute(positions, 3));
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rands, 3));
+    geom.boundingSphere = computeInstancedBoundingSphere(positions, count, 48);
 
     this.mesh = new Mesh(
       geom,
@@ -213,7 +234,7 @@ class Scene3Particles {
         blending: AdditiveBlending
       })
     );
-    this.mesh.frustumCulled = false;
+    this.mesh.frustumCulled = true;
     this.mesh.renderOrder = 4;
     this.container.add(this.mesh);
     properties.initCallFuncList.push(this.mesh);
@@ -223,7 +244,7 @@ class Scene3Particles {
 
   update(_dt) {
     if (this.mesh) {
-      this.container.visible = this.isVisible;
+      this.container.visible = this.isVisible && this.sharedUniforms.u_alpha.value > 0.001;
     }
   }
 }

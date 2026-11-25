@@ -20,6 +20,9 @@ class Navbar {
     this.activeItemIndex = -1;
     this.hoverIndex = -1;
     this.sections = [];
+    this._lastActiveRatio = -1;
+    this._lastIsMobile = null;
+    this._lastContainerVisible = null;
   }
 
   preInit() {
@@ -35,6 +38,9 @@ class Navbar {
     for (let i = 0; i < this.domItems.length; i++) {
       const item = this.domItems[i];
       item._opacity = 1;
+      item._lastOpacity = -1;
+      item._lastOffset = -1;
+      item._anchor = item.querySelector('a');
 
       item.addEventListener('click', (event) => {
         event.preventDefault();
@@ -84,7 +90,7 @@ class Navbar {
     for (let i = 0; i < this.domItems.length; i++) {
       const isCurrent = i === index;
       this.domItems[i].classList.toggle('is-active', isCurrent);
-      const anchor = this.domItems[i].querySelector('a');
+      const anchor = this.domItems[i]._anchor;
       if (anchor) {
         if (isCurrent) {
           anchor.setAttribute('aria-current', 'true');
@@ -151,44 +157,88 @@ class Navbar {
       this.activeRatio + safeDt * (this.isActive ? 1 : -1)
     );
 
+    const isContainerVisible = this.activeRatio > 0.001;
+    if (isContainerVisible !== this._lastContainerVisible) {
+      this._lastContainerVisible = isContainerVisible;
+      this.domContainer.style.visibility = isContainerVisible ? 'visible' : 'hidden';
+    }
+
+    const isMobileLayout = Boolean(properties.isMobileLayout);
+    const transformDirty =
+      this.activeRatio !== this._lastActiveRatio ||
+      isMobileLayout !== this._lastIsMobile;
+    if (transformDirty) {
+      this._lastActiveRatio = this.activeRatio;
+      this._lastIsMobile = isMobileLayout;
+    }
+
     const itemCount = this.domItems.length;
     const centerIdx = (itemCount - 1) * 0.5;
     const windowSpan = 0.8;
     const staggerStep = itemCount > 1 ? (windowSpan / (itemCount - 1)) * 0.3 : 0;
+    const isDesktop = !browser.isMobile;
+
+    if (!transformDirty && (!isDesktop || !isContainerVisible)) {
+      return;
+    }
 
     for (let i = 0; i < itemCount; i++) {
       const item = this.domItems[i];
-      const distFromCenter = Math.abs(i - centerIdx);
-      const delay = distFromCenter * staggerStep;
-      const hiddenOffset = math.fit(
-        this.activeRatio,
-        delay,
-        delay + windowSpan,
-        1,
-        0,
-        ease.cubicOut
-      );
 
-      if (properties.isMobileLayout) {
-        item.style.transform = `translate3d(0, calc(${4 * hiddenOffset} * var(--site-padding-y)), 0)`;
-      } else {
-        item.style.transform = `translate3d(calc(${-2 * hiddenOffset} * var(--site-padding-x)), 0, 0)`;
+      if (transformDirty) {
+        const distFromCenter = Math.abs(i - centerIdx);
+        const delay = distFromCenter * staggerStep;
+        const hiddenOffset = math.fit(
+          this.activeRatio,
+          delay,
+          delay + windowSpan,
+          1,
+          0,
+          ease.cubicOut
+        );
+
+        if (
+          Math.abs(hiddenOffset - item._lastOffset) > 1e-4 ||
+          (hiddenOffset === 0 && item._lastOffset !== 0) ||
+          (hiddenOffset === 1 && item._lastOffset !== 1)
+        ) {
+          item._lastOffset = hiddenOffset;
+          if (isMobileLayout) {
+            item.style.transform =
+              hiddenOffset === 0
+                ? 'translate3d(0, 0, 0)'
+                : `translate3d(0, calc(${4 * hiddenOffset} * var(--site-padding-y)), 0)`;
+          } else {
+            item.style.transform =
+              hiddenOffset === 0
+                ? 'translate3d(0, 0, 0)'
+                : `translate3d(calc(${-2 * hiddenOffset} * var(--site-padding-x)), 0, 0)`;
+          }
+        }
       }
 
       // Atenuação suave de foco nos itens vizinhos durante hover em desktop
-      if (!browser.isMobile) {
+      if (isDesktop && isContainerVisible) {
         const prevOpacity = item._opacity ?? 1;
+        let nextOpacity;
         if (this.hoverIndex < 0 || i === this.hoverIndex) {
-          item._opacity = Math.min(1, prevOpacity + 2.4 * safeDt);
+          nextOpacity = Math.min(1, prevOpacity + 2.4 * safeDt);
         } else {
           const neighborDist = Math.abs(i - this.hoverIndex);
           const targetDim = neighborDist === 1 ? 0.55 : 0.42;
-          item._opacity =
+          nextOpacity =
             prevOpacity > targetDim
               ? Math.max(targetDim, prevOpacity - 2.4 * safeDt)
               : Math.min(targetDim, prevOpacity + 2.4 * safeDt);
         }
-        item.style.opacity = String(item._opacity);
+        item._opacity = nextOpacity;
+        if (
+          Math.abs(nextOpacity - item._lastOpacity) > 1e-3 ||
+          (nextOpacity === 1 && item._lastOpacity !== 1)
+        ) {
+          item._lastOpacity = nextOpacity;
+          item.style.opacity = nextOpacity === 1 ? '1' : String(nextOpacity);
+        }
       }
     }
   }
@@ -207,6 +257,9 @@ class Header {
     this.domCTA = null;
     this.domMobileCTA = null;
     this.domMobileWrapper = null;
+    this._lastEnterRatio = -1;
+    this._lastMobileBgRatio = -1;
+    this._lastContainerVisible = null;
   }
 
   preInit() {
@@ -274,36 +327,49 @@ class Header {
 
     const enterRatio = math.fit(properties.startTime, 2, 3, 0, 1, ease.cubicOut);
     const mobileBgRatio = math.fit(properties.startTime, 3, 4, 0, 1, ease.cubicOut);
-    const yPercent = math.mix(-100, 0, enterRatio);
-    const translateStr = `translateY(${yPercent}%)`;
-    const opacityStr = String(enterRatio);
 
-    if (this.domLogo) {
-      this.domLogo.style.transform = translateStr;
-      this.domLogo.style.opacity = opacityStr;
+    const isHeaderVisible = enterRatio > 0.001;
+    if (isHeaderVisible !== this._lastContainerVisible) {
+      this._lastContainerVisible = isHeaderVisible;
+      this.domContainer.style.visibility = isHeaderVisible ? 'visible' : 'hidden';
     }
 
-    if (this.domMobileLogo) {
-      this.domMobileLogo.style.transform = translateStr;
-      this.domMobileLogo.style.opacity = opacityStr;
+    if (enterRatio !== this._lastEnterRatio) {
+      this._lastEnterRatio = enterRatio;
+      const yPercent = math.mix(-100, 0, enterRatio);
+      const translateStr =
+        enterRatio >= 1 ? 'translateY(0%)' : `translateY(${yPercent}%)`;
+      const opacityStr =
+        enterRatio >= 1 ? '1' : enterRatio <= 0 ? '0' : String(enterRatio);
+
+      if (this.domLogo) {
+        this.domLogo.style.transform = translateStr;
+        this.domLogo.style.opacity = opacityStr;
+      }
+
+      if (this.domMobileLogo) {
+        this.domMobileLogo.style.transform = translateStr;
+        this.domMobileLogo.style.opacity = opacityStr;
+      }
+
+      if (this.domCTA) {
+        this.domCTA.style.transform = translateStr;
+        this.domCTA.style.opacity = opacityStr;
+      }
+
+      if (this.domMobileCTA) {
+        this.domMobileCTA.style.transform = translateStr;
+        this.domMobileCTA.style.opacity = opacityStr;
+      }
+
+      if (this.domKicker) {
+        this.domKicker.style.transform = translateStr;
+        this.domKicker.style.opacity = opacityStr;
+      }
     }
 
-    if (this.domCTA) {
-      this.domCTA.style.transform = translateStr;
-      this.domCTA.style.opacity = opacityStr;
-    }
-
-    if (this.domMobileCTA) {
-      this.domMobileCTA.style.transform = translateStr;
-      this.domMobileCTA.style.opacity = opacityStr;
-    }
-
-    if (this.domKicker) {
-      this.domKicker.style.transform = translateStr;
-      this.domKicker.style.opacity = opacityStr;
-    }
-
-    if (this.domMobileWrapper) {
+    if (this.domMobileWrapper && mobileBgRatio !== this._lastMobileBgRatio) {
+      this._lastMobileBgRatio = mobileBgRatio;
       this.domMobileWrapper.style.setProperty('--bg-opacity', String(mobileBgRatio));
     }
   }

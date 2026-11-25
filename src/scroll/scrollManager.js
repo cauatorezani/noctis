@@ -36,6 +36,10 @@ class ScrollDomRange {
     this.showScreenOffset = 0;
     this.hideScreenOffset = 0;
     this.viewSize = 0;
+
+    this._lastScrollPixel = NaN;
+    this._lastViewSizePixel = NaN;
+    this._lastOffset = NaN;
   }
 
   update(scrollPixel, viewSizePixel, offset = 0, force = false) {
@@ -43,6 +47,15 @@ class ScrollDomRange {
 
     const safeViewSize = viewSizePixel > 0 ? viewSizePixel : 1;
     const shouldMeasure = force || this.needsUpdate;
+
+    if (
+      !shouldMeasure &&
+      this._lastScrollPixel === scrollPixel &&
+      this._lastViewSizePixel === safeViewSize &&
+      this._lastOffset === offset
+    ) {
+      return;
+    }
 
     if (shouldMeasure) {
       const rectFrom = this.refDomFrom.getBoundingClientRect();
@@ -69,6 +82,10 @@ class ScrollDomRange {
         this._right += scrollPixel;
       }
     }
+
+    this._lastScrollPixel = scrollPixel;
+    this._lastViewSizePixel = safeViewSize;
+    this._lastOffset = offset;
 
     this.left = this._left;
     this.right = this._right;
@@ -166,6 +183,8 @@ class ScrollPane {
 
     this._resizeObserver = null;
     this._onKeyDownBound = null;
+    this._lastDomX = NaN;
+    this._lastDomY = NaN;
   }
 
   init(opts = {}) {
@@ -255,12 +274,11 @@ class ScrollPane {
 
     let key;
     if (isPair) {
-      elem[0].__uuid = elem[0].__uuid || uuidHash++;
-      elem[1].__uuid = elem[1].__uuid || uuidHash++;
-      key = `${elem[0].__uuid}_${elem[1].__uuid}`;
+      const u0 = (elem[0].__uuid = elem[0].__uuid || uuidHash++);
+      const u1 = (elem[1].__uuid = elem[1].__uuid || uuidHash++);
+      key = u0 * 65536 + u1;
     } else {
-      elem.__uuid = elem.__uuid || uuidHash++;
-      key = elem.__uuid;
+      key = elem.__uuid = elem.__uuid || uuidHash++;
     }
 
     let range = this.domRanges.get(key);
@@ -514,14 +532,19 @@ class ScrollPane {
 
   syncDom() {
     if (!this.contentDom) return;
-    this.x = 0;
-    this.y = 0;
+    let nextX = 0;
+    let nextY = 0;
     if (this.isVertical) {
-      this.y = -this.scrollPixel;
+      nextY = -this.scrollPixel;
     } else {
-      this.x = -this.scrollPixel;
+      nextX = -this.scrollPixel;
     }
-    this.contentDom.style.transform = `translate3d(${this.x}px, ${this.y}px, 0px)`;
+    this.x = nextX;
+    this.y = nextY;
+    if (nextX === this._lastDomX && nextY === this._lastDomY) return;
+    this._lastDomX = nextX;
+    this._lastDomY = nextY;
+    this.contentDom.style.transform = `translate3d(${nextX}px, ${nextY}px, 0px)`;
   }
 
   get isMoveable() {
@@ -549,6 +572,11 @@ class ScrollManager extends ScrollPane {
     this._lenisWrapper = null;
     this._lenisContent = null;
     this._lenisTimeMs = 16;
+
+    this._lastIndicatorOpacity = -1;
+    this._lastIndicatorVisible = null;
+    this._lastBarHeight = -1;
+    this._lastBarOffsetY = NaN;
   }
 
   init(opts = {}) {
@@ -747,19 +775,44 @@ class ScrollManager extends ScrollPane {
       1
     );
 
+    const indicatorOpacity =
+      this.scrollIndicatorActiveRatio <= 0.002
+        ? 0
+        : this.scrollIndicatorActiveRatio >= 0.998
+          ? 1
+          : Math.round(this.scrollIndicatorActiveRatio * 200) / 200;
+    const isIndicatorVisible = indicatorOpacity > 0;
+
     if (this.domScrollIndicator) {
-      this.domScrollIndicator.style.opacity = String(this.scrollIndicatorActiveRatio);
+      if (isIndicatorVisible !== this._lastIndicatorVisible) {
+        this._lastIndicatorVisible = isIndicatorVisible;
+        this.domScrollIndicator.style.visibility = isIndicatorVisible
+          ? 'visible'
+          : 'hidden';
+      }
+      if (indicatorOpacity !== this._lastIndicatorOpacity) {
+        this._lastIndicatorOpacity = indicatorOpacity;
+        this.domScrollIndicator.style.opacity = String(indicatorOpacity);
+      }
     }
 
-    if (this.domScrollIndicatorBar) {
+    if (this.domScrollIndicatorBar && isIndicatorVisible) {
       let barScale = 1;
       let barOffset = 0;
       if (this.contentSize > 0) {
         barScale = Math.max(this.MIN_BAR_SCALE_Y, 1 / (1 + this.contentSize));
         barOffset = (this.scrollView / this.contentSize) * (1 - barScale);
       }
-      this.domScrollIndicatorBar.style.height = `${this.domScrollIndicatorHeight * barScale}px`;
-      this.domScrollIndicatorBar.style.transform = `translate3d(0, ${this.domScrollIndicatorHeight * barOffset}px, 0)`;
+      const barHeight = this.domScrollIndicatorHeight * barScale;
+      if (Math.abs(barHeight - this._lastBarHeight) > 0.05) {
+        this._lastBarHeight = barHeight;
+        this.domScrollIndicatorBar.style.height = `${barHeight}px`;
+      }
+      const barOffsetY = this.domScrollIndicatorHeight * barOffset;
+      if (Math.abs(barOffsetY - this._lastBarOffsetY) > 0.05) {
+        this._lastBarOffsetY = barOffsetY;
+        this.domScrollIndicatorBar.style.transform = `translate3d(0, ${barOffsetY}px, 0)`;
+      }
     }
 
     this.frameIdx++;

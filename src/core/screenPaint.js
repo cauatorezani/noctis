@@ -14,6 +14,7 @@ uniform vec4 u_drawTo;
 uniform float u_pushStrength;
 uniform vec3 u_dissipations;
 uniform vec2 u_vel;
+uniform float u_minDecay;
 varying vec2 v_uv;
 
 vec2 sdSegment(in vec2 p, in vec2 a, in vec2 b) {
@@ -59,9 +60,13 @@ vec3 noised(in vec2 p) {
 #endif
 
 void main() {
-  vec2 res = sdSegment(gl_FragCoord.xy, u_drawFrom.xy, u_drawTo.xy);
-  vec2 radiusWeight = mix(u_drawFrom.zw, u_drawTo.zw, res.y);
-  float d = 1.0 - smoothstep(-0.01, max(radiusWeight.x, 0.0001), res.x);
+  float d = 0.0;
+  vec2 radiusWeight = vec2(0.0);
+  if (u_drawTo.w > 0.0) {
+    vec2 res = sdSegment(gl_FragCoord.xy, u_drawFrom.xy, u_drawTo.xy);
+    radiusWeight = mix(u_drawFrom.zw, u_drawTo.zw, res.y);
+    d = 1.0 - smoothstep(-0.01, max(radiusWeight.x, 0.0001), res.x);
+  }
 
   vec4 lowData = texture2D(u_lowPaintTexture, v_uv);
   vec2 velInv = (0.5 - lowData.xy) * u_pushStrength;
@@ -78,7 +83,7 @@ void main() {
   vec4 delta = (u_dissipations.xxyz - 1.0) * data;
   vec2 newVel = u_vel * d;
   delta += vec4(newVel, radiusWeight.yy * d);
-  delta.zw = sign(delta.zw) * max(vec2(0.004), abs(delta.zw));
+  delta.zw = sign(delta.zw) * max(vec2(u_minDecay), abs(delta.zw));
 
   data += delta;
   data.xy += 0.5;
@@ -87,6 +92,7 @@ void main() {
 `;
 
 const _velDelta = new Vector2();
+const IDLE_SLEEP_SECONDS = 2.75;
 
 class ScreenPaint {
   constructor() {
@@ -95,14 +101,17 @@ class ScreenPaint {
     this._prevPaintRenderTarget = null;
     this._currPaintRenderTarget = null;
     this._material = null;
+    this._useFloat = false;
 
     this._fromDrawData = new Vector4(0, 0, 0, 0);
     this._toDrawData = new Vector4(0, 0, 0, 0);
+    this._lastStrokePoint = new Vector4(0, 0, 0, 0);
 
     this.drawEnabled = true;
     this.needsMouseDown = false;
     this.enabled = true;
 
+    // Exact Everswap ScreenPaint physical constants (useNoise = false -> laminar silky trail)
     this.minRadius = 0;
     this.maxRadius = 100;
     this.radiusDistanceRange = 100;
@@ -112,10 +121,16 @@ class ScreenPaint {
     this.weight1Dissipation = 0.985;
     this.weight2Dissipation = 0.5;
 
-    this.useNoise = true;
-    this.curlScale = 0.08;
-    this.curlStrength = 3.5;
+    this.useNoise = false;
+    this.curlScale = 0.1;
+    this.curlStrength = 5;
     this._prevUseNoise = null;
+
+    this._smoothedSpeed = 0;
+    this._hasActiveStroke = false;
+    this._gapTime = 0;
+    this._idleTime = 0;
+    this._isSleeping = true;
 
     this.sharedUniforms = {
       u_paintTexelSize: { value: new Vector2(1, 1) },
@@ -126,10 +141,11 @@ class ScreenPaint {
   }
 
   init() {
-    this._lowRenderTarget = fboHelper.createRenderTarget(1, 1);
-    this._lowBlurRenderTarget = fboHelper.createRenderTarget(1, 1);
-    this._prevPaintRenderTarget = fboHelper.createRenderTarget(1, 1);
-    this._currPaintRenderTarget = fboHelper.createRenderTarget(1, 1);
+    this._useFloat = Boolean(fboHelper.isWebGL2);
+    this._lowRenderTarget = fboHelper.createRenderTarget(1, 1, false, this._useFloat);
+    this._lowBlurRenderTarget = fboHelper.createRenderTarget(1, 1, false, this._useFloat);
+    this._prevPaintRenderTarget = fboHelper.createRenderTarget(1, 1, false, this._useFloat);
+    this._currPaintRenderTarget = fboHelper.createRenderTarget(1, 1, false, this._useFloat);
 
     this.sharedUniforms.u_lowPaintTexture.value = this._lowRenderTarget.texture;
     this.sharedUniforms.u_prevPaintTexture.value = this._prevPaintRenderTarget.texture;
@@ -146,7 +162,14 @@ class ScreenPaint {
         u_curlScale: { value: this.curlScale },
         u_curlStrength: { value: this.curlStrength },
         u_vel: { value: new Vector2(0, 0) },
-        u_dissipations: { value: new Vector3(this.velocityDissipation, this.weight1Dissipation, this.weight2Dissipation) }
+        u_dissipations: {
+          value: new Vector3(
+            this.velocityDissipation,
+            this.weight1Dissipation,
+            this.weight2Dissipation
+          )
+        },
+        u_minDecay: { value: 0.004 }
       },
       vertexShader: fboHelper.vertexShader,
       fragmentShader: fboHelper.precisionPrefix + SCREEN_PAINT_FRAG,
@@ -165,7 +188,10 @@ class ScreenPaint {
     const lowW = Math.max(2, width >> 4);
     const lowH = Math.max(2, height >> 4);
 
-    if (paintW !== this._currPaintRenderTarget.width || paintH !== this._currPaintRenderTarget.height) {
+    if (
+      paintW !== this._currPaintRenderTarget.width ||
+      paintH !== this._currPaintRenderTarget.height
+    ) {
       this._currPaintRenderTarget.setSize(paintW, paintH);
       this._prevPaintRenderTarget.setSize(paintW, paintH);
       this._lowRenderTarget.setSize(lowW, lowH);
@@ -177,15 +203,39 @@ class ScreenPaint {
 
   clear() {
     if (!this._lowRenderTarget || !this._material) return;
-    fboHelper.clearColor(0.5, 0.5, 0, 0, this._lowRenderTarget);
-    fboHelper.clearColor(0.5, 0.5, 0, 0, this._lowBlurRenderTarget);
-    fboHelper.clearColor(0.5, 0.5, 0, 0, this._prevPaintRenderTarget);
-    fboHelper.clearColor(0.5, 0.5, 0, 0, this._currPaintRenderTarget);
+    fboHelper.clearColor(0.5, 0.5, 0, 0, this._lowRenderTarget, true);
+    fboHelper.clearColor(0.5, 0.5, 0, 0, this._lowBlurRenderTarget, true);
+    fboHelper.clearColor(0.5, 0.5, 0, 0, this._prevPaintRenderTarget, true);
+    fboHelper.clearColor(0.5, 0.5, 0, 0, this._currPaintRenderTarget, false);
+    this.sharedUniforms.u_prevPaintTexture.value = this._prevPaintRenderTarget.texture;
+    this.sharedUniforms.u_currPaintTexture.value = this._currPaintRenderTarget.texture;
     this._material.uniforms.u_vel.value.set(0, 0);
+    this._fromDrawData.set(0, 0, 0, 0);
+    this._toDrawData.set(0, 0, 0, 0);
+    this._lastStrokePoint.set(0, 0, 0, 0);
+    this._smoothedSpeed = 0;
+    this._hasActiveStroke = false;
+    this._gapTime = 0;
+    this._idleTime = 0;
+    this._isSleeping = true;
   }
 
   update(dt) {
     if (!this.enabled || !this._material || !this._currPaintRenderTarget) return;
+
+    const canDraw =
+      this.drawEnabled &&
+      input.hadMoved &&
+      (!(this.needsMouseDown || browser.isMobile) || (input.isDown && input.wasDown));
+
+    const pixelDist = canDraw ? input.mousePixelXY.distanceTo(input.prevMousePixelXY) : 0;
+    const maxJump = Math.max(properties.viewportWidth, properties.viewportHeight) * 0.65;
+    const hasStrokeStep = pixelDist > 0.05 && pixelDist <= maxJump;
+
+    // Idle-sleep fast path: zero FBO passes when pointer is idle and paint has fully dissipated
+    if (!hasStrokeStep && this._isSleeping) {
+      return;
+    }
 
     if (this.useNoise !== this._prevUseNoise) {
       if (this.useNoise) {
@@ -197,8 +247,71 @@ class ScreenPaint {
       this._prevUseNoise = this.useNoise;
     }
 
+    const safeDt = Number.isFinite(dt) && dt > 0 ? dt : 1 / 60;
+    const frameScale = math.clamp(safeDt * 60, 0.1, 4.0);
+
     const w = this._currPaintRenderTarget.width;
     const h = this._currPaintRenderTarget.height;
+    const vh = Math.max(1, properties.viewportHeight);
+
+    const currTexX = (input.mouseXY.x + 1) * w * 0.5;
+    const currTexY = (input.mouseXY.y + 1) * h * 0.5;
+
+    if (hasStrokeStep) {
+      this._isSleeping = false;
+      this._idleTime = 0;
+      this._gapTime = 0;
+
+      // Normalize pointer speed to 60Hz-equivalent px/frame so 60Hz, 120Hz, 144Hz & 240Hz draw identical brush widths
+      const instSpeed60 = pixelDist / Math.max(frameScale, 0.35);
+      const smoothAlpha = 1 - Math.pow(0.28, frameScale);
+      this._smoothedSpeed = this._hasActiveStroke
+        ? this._smoothedSpeed + (instSpeed60 - this._smoothedSpeed) * smoothAlpha
+        : instSpeed60;
+
+      const cssRadius = math.fit(
+        this._smoothedSpeed,
+        0,
+        this.radiusDistanceRange,
+        this.minRadius,
+        this.maxRadius
+      );
+      const texRadius = (cssRadius / vh) * h;
+
+      if (!this._hasActiveStroke) {
+        const prevTexX = (input.prevMouseXY.x + 1) * w * 0.5;
+        const prevTexY = (input.prevMouseXY.y + 1) * h * 0.5;
+        this._fromDrawData.set(prevTexX, prevTexY, texRadius * 0.65, 1);
+        this._hasActiveStroke = true;
+      } else {
+        this._fromDrawData.copy(this._lastStrokePoint);
+      }
+
+      this._toDrawData.set(currTexX, currTexY, texRadius, 1);
+      this._lastStrokePoint.copy(this._toDrawData);
+
+      _velDelta
+        .set(
+          this._toDrawData.x - this._fromDrawData.x,
+          this._toDrawData.y - this._fromDrawData.y
+        )
+        .multiplyScalar(0.8 / 60);
+    } else {
+      this._gapTime += safeDt;
+      if (this._gapTime > 0.045) {
+        this._hasActiveStroke = false;
+        this._smoothedSpeed *= Math.pow(0.35, frameScale);
+      }
+      this._fromDrawData.set(currTexX, currTexY, 0, 0);
+      this._toDrawData.set(currTexX, currTexY, 0, 0);
+      _velDelta.set(0, 0);
+
+      this._idleTime += safeDt;
+      if (this._idleTime >= IDLE_SLEEP_SECONDS) {
+        this.clear();
+        return;
+      }
+    }
 
     const swap = this._prevPaintRenderTarget;
     this._prevPaintRenderTarget = this._currPaintRenderTarget;
@@ -207,50 +320,22 @@ class ScreenPaint {
     this.sharedUniforms.u_prevPaintTexture.value = this._prevPaintRenderTarget.texture;
     this.sharedUniforms.u_currPaintTexture.value = this._currPaintRenderTarget.texture;
 
-    this._material.uniforms.u_drawFrom.value.z = this._material.uniforms.u_drawTo.value.z;
-
-    const pixelDist = input.mousePixelXY.distanceTo(input.prevMousePixelXY);
-    let radius = math.fit(pixelDist, 0, this.radiusDistanceRange, this.minRadius, this.maxRadius);
-
-    const movedRecently = input.hadMoved || input.hasMoved || pixelDist > 0.01;
-    if (
-      !movedRecently ||
-      !this.drawEnabled ||
-      ((this.needsMouseDown || browser.isMobile) && (!input.isDown || !input.wasDown))
-    ) {
-      radius = 0;
-    }
-
-    const vh = Math.max(1, properties.viewportHeight);
-    radius = (radius / vh) * h;
-
-    this._material.uniforms.u_pushStrength.value = this.pushStrength;
-    this._material.uniforms.u_curlScale.value = this.curlScale;
-    this._material.uniforms.u_curlStrength.value = this.curlStrength;
-    this._material.uniforms.u_dissipations.value.set(
-      this.velocityDissipation,
-      this.weight1Dissipation,
-      this.weight2Dissipation
+    const u = this._material.uniforms;
+    u.u_pushStrength.value = this.pushStrength * frameScale;
+    u.u_curlScale.value = this.curlScale;
+    u.u_curlStrength.value = this.curlStrength * frameScale;
+    u.u_minDecay.value = Math.max(0.004 * frameScale, this._useFloat ? 0.0002 : 0.004);
+    u.u_dissipations.value.set(
+      Math.pow(this.velocityDissipation, frameScale),
+      Math.pow(this.weight1Dissipation, frameScale),
+      Math.pow(this.weight2Dissipation, frameScale)
     );
-
-    this._fromDrawData.copy(this._toDrawData);
-    this._toDrawData.set(
-      ((input.mouseXY.x + 1) * w) * 0.5,
-      ((input.mouseXY.y + 1) * h) * 0.5,
-      radius,
-      1
-    );
-
-    _velDelta
-      .set(this._toDrawData.x - this._fromDrawData.x, this._toDrawData.y - this._fromDrawData.y)
-      .multiplyScalar(dt * 0.8);
-
-    this._material.uniforms.u_vel.value
-      .multiplyScalar(this.accelerationDissipation)
+    u.u_vel.value
+      .multiplyScalar(Math.pow(this.accelerationDissipation, frameScale))
       .add(_velDelta);
 
-    fboHelper.render(this._material, this._currPaintRenderTarget);
-    fboHelper.copy(this._currPaintRenderTarget.texture, this._lowRenderTarget);
+    fboHelper.render(this._material, this._currPaintRenderTarget, true);
+    fboHelper.copy(this._currPaintRenderTarget.texture, this._lowRenderTarget, true);
     blur.blur(4, 1, this._lowRenderTarget, this._lowBlurRenderTarget);
   }
 }

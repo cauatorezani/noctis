@@ -10,6 +10,50 @@ const IVORY_SILVER_RGB = '235, 244, 255';
 const CYAN_RGB = '158, 231, 255';
 const VIOLET_RGB = '165, 148, 255';
 
+const MAX_2D_DPR = 1.5;
+const CTX_CACHE = new WeakMap();
+const _scaleOut = { scaleX: 1, scaleY: 1 };
+
+function getCtxCache(ctx) {
+  let cache = CTX_CACHE.get(ctx);
+  if (!cache) {
+    cache = {
+      ebW: -1,
+      ebH: -1,
+      ebSX: -1,
+      ebSY: -1,
+      ebStaticKey: '',
+      ebDiamondKey: '',
+      ebDiamondGrad: null,
+      enW: -1,
+      enH: -1,
+      enSX: -1,
+      enSY: -1,
+      enStaticKey: '',
+      enEmblemRadius: -1,
+      enEmblemGlow: null,
+      enEmblemAxisV: null,
+      enEmblemAxisH: null,
+      relW: -1,
+      relH: -1,
+      relSX: -1,
+      relSY: -1,
+      relSq: -1,
+      relEm: -1,
+      relEmblemRadius: -1,
+      relPortalGlow: null,
+      relHorizonGrad: null,
+      trW: -1,
+      trH: -1,
+      trSX: -1,
+      trSY: -1,
+      trCleared: false
+    };
+    CTX_CACHE.set(ctx, cache);
+  }
+  return cache;
+}
+
 /**
  * Cria um gradiente linear com extremidades transparentes e núcleo luminoso sutil.
  */
@@ -24,19 +68,26 @@ export function makeLineGradient(ctx, x0, y0, x1, y1, alpha = 1, rgb = LUNAR_RGB
 }
 
 /**
- * Traça um segmento 2D nítido entre start=[x,y] e end=[x,y].
+ * Traça um segmento 2D nítido entre (x0, y0) e (x1, y1) sem alocar arrays.
  */
-export function drawLine(ctx, start, end, strokeStyle, lineWidth = 1) {
-  const dx = end[0] - start[0];
-  const dy = end[1] - start[1];
+function drawSegment(ctx, x0, y0, x1, y1, strokeStyle, lineWidth = 1) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
   if (dx * dx + dy * dy < 1e-6) return;
 
   ctx.strokeStyle = strokeStyle;
   ctx.lineWidth = lineWidth;
   ctx.beginPath();
-  ctx.moveTo(start[0], start[1]);
-  ctx.lineTo(end[0], end[1]);
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
   ctx.stroke();
+}
+
+/**
+ * Traça um segmento 2D nítido entre start=[x,y] e end=[x,y].
+ */
+export function drawLine(ctx, start, end, strokeStyle, lineWidth = 1) {
+  drawSegment(ctx, start[0], start[1], end[0], end[1], strokeStyle, lineWidth);
 }
 
 /**
@@ -76,41 +127,36 @@ export function drawSquareLine(
   const r2 = math.fit(ratio, STAGGER_RATIOS[2][0], STAGGER_RATIOS[2][1], -1, 1);
   const r3 = math.fit(ratio, STAGGER_RATIOS[3][0], STAGGER_RATIOS[3][1], -1, 1);
 
-  const leftEdge = {
-    start: [-half + inset, -half],
-    end: [-half + inset, r0 * half],
-  };
-  const rightEdge = {
-    start: [half - inset, half],
-    end: [half - inset, -r1 * half],
-  };
-  const bottomEdge = {
-    start: [-half, half - inset],
-    end: [r2 * half, half - inset],
-  };
-  const topEdge = {
-    start: [half, -half + inset],
-    end: [-r3 * half, -half + inset],
-  };
-
   if (r0 > -1) {
-    const gradLeft = makeLineGradient(ctx, 0, leftEdge.start[1], 0, leftEdge.end[1], alpha, rgb);
-    drawLine(ctx, leftEdge.start, leftEdge.end, gradLeft, lineWidth);
+    const x = -half + inset;
+    const y0 = -half;
+    const y1 = r0 * half;
+    const gradLeft = makeLineGradient(ctx, 0, y0, 0, y1, alpha, rgb);
+    drawSegment(ctx, x, y0, x, y1, gradLeft, lineWidth);
   }
 
   if (r1 > -1) {
-    const gradRight = makeLineGradient(ctx, 0, rightEdge.start[1], 0, rightEdge.end[1], alpha, rgb);
-    drawLine(ctx, rightEdge.start, rightEdge.end, gradRight, lineWidth);
+    const x = half - inset;
+    const y0 = half;
+    const y1 = -r1 * half;
+    const gradRight = makeLineGradient(ctx, 0, y0, 0, y1, alpha, rgb);
+    drawSegment(ctx, x, y0, x, y1, gradRight, lineWidth);
   }
 
   if (r2 > -1) {
-    const gradBottom = makeLineGradient(ctx, bottomEdge.start[0], 0, bottomEdge.end[0], 0, alpha, rgb);
-    drawLine(ctx, bottomEdge.start, bottomEdge.end, gradBottom, lineWidth);
+    const x0 = -half;
+    const x1 = r2 * half;
+    const y = half - inset;
+    const gradBottom = makeLineGradient(ctx, x0, 0, x1, 0, alpha, rgb);
+    drawSegment(ctx, x0, y, x1, y, gradBottom, lineWidth);
   }
 
   if (r3 > -1) {
-    const gradTop = makeLineGradient(ctx, topEdge.start[0], 0, topEdge.end[0], 0, alpha, rgb);
-    drawLine(ctx, topEdge.start, topEdge.end, gradTop, lineWidth);
+    const x0 = half;
+    const x1 = -r3 * half;
+    const y = -half + inset;
+    const gradTop = makeLineGradient(ctx, x0, 0, x1, 0, alpha, rgb);
+    drawSegment(ctx, x0, y, x1, y, gradTop, lineWidth);
   }
 }
 
@@ -118,14 +164,16 @@ export function drawSquareLine(
  * Resolve o fator de escala HiDPI real entre as dimensões físicas do canvas e o espaço CSS.
  */
 function resolveCanvasScale(ctx, cssWidth, cssHeight, dpr = 1) {
-  const safeDpr = dpr > 0 ? dpr : 1;
+  const safeDpr = Math.min(MAX_2D_DPR, dpr > 0 ? dpr : 1);
   const canvas = ctx.canvas;
   if (!canvas || cssWidth <= 0 || cssHeight <= 0) {
-    return { scaleX: safeDpr, scaleY: safeDpr };
+    _scaleOut.scaleX = safeDpr;
+    _scaleOut.scaleY = safeDpr;
+    return _scaleOut;
   }
-  const scaleX = canvas.width > 0 ? canvas.width / cssWidth : safeDpr;
-  const scaleY = canvas.height > 0 ? canvas.height / cssHeight : safeDpr;
-  return { scaleX, scaleY };
+  _scaleOut.scaleX = canvas.width > 0 ? canvas.width / cssWidth : safeDpr;
+  _scaleOut.scaleY = canvas.height > 0 ? canvas.height / cssHeight : safeDpr;
+  return _scaleOut;
 }
 
 /**
@@ -234,10 +282,26 @@ function drawEverbladeCrystalDiamond(ctx, cx, cy, curRx, curRy, outlineAlpha, de
   const a = math.saturate(outlineAlpha);
   if (a <= 0.002 || curRy <= 0.5 || curRx <= 0.25) return;
 
-  const outlineGrad = ctx.createLinearGradient(cx, cy - curRy, cx, cy + curRy);
-  outlineGrad.addColorStop(0, `rgba(248, 250, 255, ${0.92 * a})`);
-  outlineGrad.addColorStop(0.5, `rgba(232, 243, 255, ${0.82 * a})`);
-  outlineGrad.addColorStop(1, `rgba(248, 250, 255, ${0.92 * a})`);
+  let outlineGrad;
+  if (a >= 0.999) {
+    const cache = getCtxCache(ctx);
+    const key = `${cx.toFixed(1)}_${cy.toFixed(1)}_${curRy.toFixed(1)}`;
+    if (cache.ebDiamondKey === key && cache.ebDiamondGrad) {
+      outlineGrad = cache.ebDiamondGrad;
+    } else {
+      outlineGrad = ctx.createLinearGradient(cx, cy - curRy, cx, cy + curRy);
+      outlineGrad.addColorStop(0, 'rgba(248, 250, 255, 0.92)');
+      outlineGrad.addColorStop(0.5, 'rgba(232, 243, 255, 0.82)');
+      outlineGrad.addColorStop(1, 'rgba(248, 250, 255, 0.92)');
+      cache.ebDiamondKey = key;
+      cache.ebDiamondGrad = outlineGrad;
+    }
+  } else {
+    outlineGrad = ctx.createLinearGradient(cx, cy - curRy, cx, cy + curRy);
+    outlineGrad.addColorStop(0, `rgba(248, 250, 255, ${0.92 * a})`);
+    outlineGrad.addColorStop(0.5, `rgba(232, 243, 255, ${0.82 * a})`);
+    outlineGrad.addColorStop(1, `rgba(248, 250, 255, ${0.92 * a})`);
+  }
 
   ctx.save();
   ctx.lineJoin = 'miter';
@@ -271,12 +335,19 @@ function drawEverbladeCrystalDiamond(ctx, cx, cy, curRx, curRy, outlineAlpha, de
     ctx.closePath();
     ctx.stroke();
 
-    // Micro-ticks / micro-marcadores nos 4 vértices cardeais
-    const tickStyle = `rgba(${LUNAR_RGB}, ${0.46 * dAlpha})`;
-    drawLine(ctx, [cx, cy - curRy - 3.6], [cx, cy - curRy + 2.4], tickStyle, 0.85);
-    drawLine(ctx, [cx, cy + curRy - 2.4], [cx, cy + curRy + 3.6], tickStyle, 0.85);
-    drawLine(ctx, [cx - curRx - 3.6, cy], [cx - curRx + 2.4, cy], tickStyle, 0.85);
-    drawLine(ctx, [cx + curRx - 2.4, cy], [cx + curRx + 3.6, cy], tickStyle, 0.85);
+    // Micro-ticks / micro-marcadores nos 4 vértices cardeais (1 único stroke batch)
+    ctx.strokeStyle = `rgba(${LUNAR_RGB}, ${0.46 * dAlpha})`;
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - curRy - 3.6);
+    ctx.lineTo(cx, cy - curRy + 2.4);
+    ctx.moveTo(cx, cy + curRy - 2.4);
+    ctx.lineTo(cx, cy + curRy + 3.6);
+    ctx.moveTo(cx - curRx - 3.6, cy);
+    ctx.lineTo(cx - curRx + 2.4, cy);
+    ctx.moveTo(cx + curRx - 2.4, cy);
+    ctx.lineTo(cx + curRx + 3.6, cy);
+    ctx.stroke();
   }
 
   ctx.restore();
@@ -304,6 +375,36 @@ export function drawEverbladeLogo(
   if (!ctx || width <= 0 || height <= 0) return;
 
   const { scaleX, scaleY } = resolveCanvasScale(ctx, width, height, dpr);
+  const cache = getCtxCache(ctx);
+  const staticKey =
+    progress <= 0 || progress >= 1
+      ? 'empty'
+      : progress > 0.44 && progress <= 0.66
+        ? 'C'
+        : progress > 0.84 && progress <= 0.94
+          ? 'E'
+          : '';
+
+  if (
+    staticKey &&
+    cache.ebStaticKey === staticKey &&
+    cache.ebW === width &&
+    cache.ebH === height &&
+    cache.ebSX === scaleX &&
+    cache.ebSY === scaleY
+  ) {
+    if (domLogoBg && domLogoBg.style) {
+      domLogoBg.style.setProperty('--opacity', staticKey === 'C' ? '1' : '0');
+    }
+    return;
+  }
+
+  cache.ebW = width;
+  cache.ebH = height;
+  cache.ebSX = scaleX;
+  cache.ebSY = scaleY;
+  cache.ebStaticKey = staticKey;
+
   const cx = width * 0.5;
   const cy = height * 0.5;
   const rx = width * 0.475;
@@ -394,15 +495,23 @@ export function drawEverbladeLogo(
 function drawEvernetAstralEmblem(ctx, radius, alpha) {
   if (alpha <= 0.002 || radius <= 2) return;
 
+  const cache = getCtxCache(ctx);
+  if (cache.enEmblemRadius !== radius || !cache.enEmblemGlow) {
+    const glow = ctx.createRadialGradient(0, 0, radius * 0.06, 0, 0, radius * 1.05);
+    glow.addColorStop(0, `rgba(${CYAN_RGB}, 0.22)`);
+    glow.addColorStop(0.5, `rgba(${VIOLET_RGB}, 0.09)`);
+    glow.addColorStop(1, `rgba(${LUNAR_RGB}, 0)`);
+    cache.enEmblemGlow = glow;
+    cache.enEmblemAxisV = makeLineGradient(ctx, 0, -radius, 0, radius, 0.45);
+    cache.enEmblemAxisH = makeLineGradient(ctx, -radius, 0, radius, 0, 0.45);
+    cache.enEmblemRadius = radius;
+  }
+
   ctx.save();
   ctx.globalAlpha = math.saturate(alpha);
 
-  // Halo radial bioluminescente sutil no centro
-  const glow = ctx.createRadialGradient(0, 0, radius * 0.06, 0, 0, radius * 1.05);
-  glow.addColorStop(0, `rgba(${CYAN_RGB}, 0.22)`);
-  glow.addColorStop(0.5, `rgba(${VIOLET_RGB}, 0.09)`);
-  glow.addColorStop(1, `rgba(${LUNAR_RGB}, 0)`);
-  ctx.fillStyle = glow;
+  // Halo radial bioluminescente sutil no centro (gradiente cacheado por radius)
+  ctx.fillStyle = cache.enEmblemGlow;
   ctx.beginPath();
   ctx.arc(0, 0, radius * 1.05, 0, Math.PI * 2);
   ctx.fill();
@@ -450,11 +559,9 @@ function drawEvernetAstralEmblem(ctx, radius, alpha) {
   ctx.closePath();
   ctx.stroke();
 
-  // Eixos finos de astrolábio com gradiente
-  const axisGradV = makeLineGradient(ctx, 0, -radius, 0, radius, 0.45);
-  drawLine(ctx, [0, -radius], [0, radius], axisGradV, 0.85);
-  const axisGradH = makeLineGradient(ctx, -radius, 0, radius, 0, 0.45);
-  drawLine(ctx, [-radius, 0], [radius, 0], axisGradH, 0.85);
+  // Eixos finos de astrolábio com gradiente cacheado
+  drawSegment(ctx, 0, -radius, 0, radius, cache.enEmblemAxisV, 0.85);
+  drawSegment(ctx, -radius, 0, radius, 0, cache.enEmblemAxisH, 0.85);
 
   // Estrela polar central
   drawFourPointStarPath(ctx, radius * 0.28, 0.2);
@@ -479,6 +586,36 @@ export function drawEvernetLogo(ctx, width, height, dpr, ratio, domLogo) {
   if (!ctx || width <= 0 || height <= 0) return;
 
   const { scaleX, scaleY } = resolveCanvasScale(ctx, width, height, dpr);
+  const cache = getCtxCache(ctx);
+  const staticKey =
+    ratio <= 0 || ratio >= 1
+      ? 'empty'
+      : ratio >= 0.7 && ratio <= 0.85
+        ? 'full'
+        : '';
+
+  if (
+    staticKey &&
+    cache.enStaticKey === staticKey &&
+    cache.enW === width &&
+    cache.enH === height &&
+    cache.enSX === scaleX &&
+    cache.enSY === scaleY
+  ) {
+    if (domLogo && domLogo.style) {
+      const logoOpacity =
+        math.fit(ratio, 0.65, 0.7, 0, 1) * math.fit(ratio, 0.8, 0.9, 1, 0);
+      domLogo.style.setProperty('--opacity', String(logoOpacity));
+    }
+    return;
+  }
+
+  cache.enW = width;
+  cache.enH = height;
+  cache.enSX = scaleX;
+  cache.enSY = scaleY;
+  cache.enStaticKey = staticKey;
+
   const cx = width * 0.5;
   const cy = height * 0.5;
   const half = width * 0.5;
@@ -488,65 +625,67 @@ export function drawEvernetLogo(ctx, width, height, dpr, ratio, domLogo) {
   ctx.scale(scaleX, scaleY);
   ctx.clearRect(0, 0, width, height);
 
-  // 1) Linha guia horizontal inicial
-  ctx.save();
-  ctx.translate(cx, cy);
-  const lineStart = math.fit(ratio, 0.27, 0.37, -half, half);
-  const lineEnd = math.fit(ratio, 0, 0.1, lineStart, half);
-  if (Math.abs(lineEnd - lineStart) > 0.5) {
-    const grad = makeLineGradient(ctx, lineStart, 0, lineEnd, 0, 1);
-    drawLine(ctx, [lineStart, 0], [lineEnd, 0], grad, 1);
-  }
-  ctx.restore();
-
-  // 2) 3 molduras concêntricas de losangos (0.52, 0.752, 1.0)
-  const exitProgress = math.fit(ratio, 0.85, 1.0, 0, 1);
-  const frameAlpha = 1 - exitProgress;
-
-  if (frameAlpha > 0) {
-    const baseSquare = 0.5 * diag;
-
+  if (ratio > 0 && ratio < 1) {
+    // 1) Linha guia horizontal inicial
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(-Math.PI * 0.25);
-
-    drawSquareLine(
-      ctx,
-      baseSquare * 0.52 * math.fit(exitProgress, 0, 0.5, 1, 0),
-      math.fit(ratio, 0.5, 0.65, 0, 1),
-      frameAlpha
-    );
-
-    drawSquareLine(
-      ctx,
-      baseSquare * 0.752 * math.fit(exitProgress, 0.25, 0.75, 1, 0),
-      math.fit(ratio, 0.525, 0.675, 0, 1),
-      frameAlpha
-    );
-
-    drawSquareLine(
-      ctx,
-      baseSquare * 1.0 * math.fit(exitProgress, 0.5, 1.0, 1, 0),
-      math.fit(ratio, 0.55, 0.7, 0, 1),
-      frameAlpha
-    );
-
+    const lineStart = math.fit(ratio, 0.27, 0.37, -half, half);
+    const lineEnd = math.fit(ratio, 0, 0.1, lineStart, half);
+    if (Math.abs(lineEnd - lineStart) > 0.5) {
+      const grad = makeLineGradient(ctx, lineStart, 0, lineEnd, 0, 1);
+      drawSegment(ctx, lineStart, 0, lineEnd, 0, grad, 1);
+    }
     ctx.restore();
-  }
 
-  // 3) Emblema lunar/rede central em Canvas 2D puro (sem depender de evernet.png)
-  const emblemAlpha = math.fit(ratio, 0.55, 0.65, 0, 1) * math.fit(ratio, 0.85, 0.88, 1, 0);
-  if (emblemAlpha > 0.002) {
-    ctx.save();
-    ctx.translate(cx, cy);
-    drawEvernetAstralEmblem(ctx, width * 0.2, emblemAlpha);
-    ctx.restore();
+    // 2) 3 molduras concêntricas de losangos (0.52, 0.752, 1.0)
+    const exitProgress = math.fit(ratio, 0.85, 1.0, 0, 1);
+    const frameAlpha = 1 - exitProgress;
+
+    if (frameAlpha > 0) {
+      const baseSquare = 0.5 * diag;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-Math.PI * 0.25);
+
+      drawSquareLine(
+        ctx,
+        baseSquare * 0.52 * math.fit(exitProgress, 0, 0.5, 1, 0),
+        math.fit(ratio, 0.5, 0.65, 0, 1),
+        frameAlpha
+      );
+
+      drawSquareLine(
+        ctx,
+        baseSquare * 0.752 * math.fit(exitProgress, 0.25, 0.75, 1, 0),
+        math.fit(ratio, 0.525, 0.675, 0, 1),
+        frameAlpha
+      );
+
+      drawSquareLine(
+        ctx,
+        baseSquare * 1.0 * math.fit(exitProgress, 0.5, 1.0, 1, 0),
+        math.fit(ratio, 0.55, 0.7, 0, 1),
+        frameAlpha
+      );
+
+      ctx.restore();
+    }
+
+    // 3) Emblema lunar/rede central em Canvas 2D puro (sem depender de evernet.png)
+    const emblemAlpha = math.fit(ratio, 0.55, 0.65, 0, 1) * math.fit(ratio, 0.85, 0.88, 1, 0);
+    if (emblemAlpha > 0.002) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      drawEvernetAstralEmblem(ctx, width * 0.2, emblemAlpha);
+      ctx.restore();
+    }
   }
 
   ctx.restore();
 
-  const logoOpacity = math.fit(ratio, 0.65, 0.7, 0, 1) * math.fit(ratio, 0.8, 0.9, 1, 0);
   if (domLogo && domLogo.style) {
+    const logoOpacity = math.fit(ratio, 0.65, 0.7, 0, 1) * math.fit(ratio, 0.8, 0.9, 1, 0);
     domLogo.style.setProperty('--opacity', String(logoOpacity));
   }
 }
@@ -558,15 +697,22 @@ export function drawEvernetLogo(ctx, width, height, dpr, ratio, domLogo) {
 function drawRelayersPortalEmblem(ctx, radius, alpha) {
   if (alpha <= 0.002 || radius <= 2) return;
 
+  const cache = getCtxCache(ctx);
+  if (cache.relEmblemRadius !== radius || !cache.relPortalGlow) {
+    const portalGlow = ctx.createRadialGradient(0, 0, radius * 0.04, 0, 0, radius * 1.15);
+    portalGlow.addColorStop(0, `rgba(${CYAN_RGB}, 0.24)`);
+    portalGlow.addColorStop(0.45, `rgba(${VIOLET_RGB}, 0.08)`);
+    portalGlow.addColorStop(1, `rgba(${LUNAR_RGB}, 0)`);
+    cache.relPortalGlow = portalGlow;
+    cache.relHorizonGrad = makeLineGradient(ctx, -radius * 0.85, 0, radius * 0.85, 0, 0.65);
+    cache.relEmblemRadius = radius;
+  }
+
   ctx.save();
   ctx.globalAlpha = math.saturate(alpha);
 
-  // Brilho interno de refração cristalina
-  const portalGlow = ctx.createRadialGradient(0, 0, radius * 0.04, 0, 0, radius * 1.15);
-  portalGlow.addColorStop(0, `rgba(${CYAN_RGB}, 0.24)`);
-  portalGlow.addColorStop(0.45, `rgba(${VIOLET_RGB}, 0.08)`);
-  portalGlow.addColorStop(1, `rgba(${LUNAR_RGB}, 0)`);
-  ctx.fillStyle = portalGlow;
+  // Brilho interno de refração cristalina (gradiente cacheado por radius)
+  ctx.fillStyle = cache.relPortalGlow;
   ctx.beginPath();
   ctx.arc(0, 0, radius * 1.15, 0, Math.PI * 2);
   ctx.fill();
@@ -617,9 +763,8 @@ function drawRelayersPortalEmblem(ctx, radius, alpha) {
   ctx.lineWidth = 0.85;
   ctx.strokeRect(-sq, -sq, sq * 2, sq * 2);
 
-  // Linha de horizonte espelhada (reflexo do lago estrelado)
-  const horizonGrad = makeLineGradient(ctx, -radius * 0.85, 0, radius * 0.85, 0, 0.65);
-  drawLine(ctx, [-radius * 0.85, 0], [radius * 0.85, 0], horizonGrad, 0.95);
+  // Linha de horizonte espelhada (gradiente cacheado por radius)
+  drawSegment(ctx, -radius * 0.85, 0, radius * 0.85, 0, cache.relHorizonGrad, 0.95);
 
   // Núcleo estelar central de 4 pontas + vértices zenital/nadir
   drawFourPointStarPath(ctx, radius * 0.25, 0.2);
@@ -641,6 +786,28 @@ export function drawRelayersLogo(ctx, width, height, dpr, ratio, domLogo = null)
   if (!ctx || width <= 0 || height <= 0) return;
 
   const { scaleX, scaleY } = resolveCanvasScale(ctx, width, height, dpr);
+  const squareProgress = math.fit(ratio, 0.035, 0.2, 0, 1) * math.fit(ratio, 0.8, 1.0, 1, 0);
+  const emblemAlpha = math.fit(ratio, 0.1, 0.2, 0, 1) * math.fit(ratio, 0.8, 0.95, 1, 0);
+
+  const cache = getCtxCache(ctx);
+  if (
+    cache.relW === width &&
+    cache.relH === height &&
+    cache.relSX === scaleX &&
+    cache.relSY === scaleY &&
+    cache.relSq === squareProgress &&
+    cache.relEm === emblemAlpha
+  ) {
+    return;
+  }
+
+  cache.relW = width;
+  cache.relH = height;
+  cache.relSX = scaleX;
+  cache.relSY = scaleY;
+  cache.relSq = squareProgress;
+  cache.relEm = emblemAlpha;
+
   const cx = width * 0.5;
   const cy = height * 0.5;
   const diag = width * Math.SQRT2;
@@ -650,7 +817,6 @@ export function drawRelayersLogo(ctx, width, height, dpr, ratio, domLogo = null)
   ctx.clearRect(0, 0, width, height);
 
   // 1) Moldura losango principal
-  const squareProgress = math.fit(ratio, 0.035, 0.2, 0, 1) * math.fit(ratio, 0.8, 1.0, 1, 0);
   if (squareProgress > 0) {
     ctx.save();
     ctx.translate(cx, cy);
@@ -660,7 +826,6 @@ export function drawRelayersLogo(ctx, width, height, dpr, ratio, domLogo = null)
   }
 
   // 2) Emblema portal cristalino central em Canvas 2D puro (sem depender de relayers.png)
-  const emblemAlpha = math.fit(ratio, 0.1, 0.2, 0, 1) * math.fit(ratio, 0.8, 0.95, 1, 0);
   if (emblemAlpha > 0.002) {
     ctx.save();
     ctx.translate(cx, cy);
@@ -670,9 +835,8 @@ export function drawRelayersLogo(ctx, width, height, dpr, ratio, domLogo = null)
 
   ctx.restore();
 
-  const targetContainer = domLogo || (ctx.canvas ? ctx.canvas.parentElement : null);
-  if (targetContainer && targetContainer.style) {
-    targetContainer.style.setProperty('--opacity', String(emblemAlpha));
+  if (domLogo && domLogo.style) {
+    domLogo.style.setProperty('--opacity', String(emblemAlpha));
   }
 }
 
@@ -695,13 +859,25 @@ export function drawTransitionDiamond(
   const isRelayers = relayersHideRatio > 0 && relayersHideRatio < 1;
   const isJoin = joinHideRatio > 0;
   const { scaleX, scaleY } = resolveCanvasScale(ctx, viewportW, viewportH, dpr);
+  const cache = getCtxCache(ctx);
 
-  ctx.save();
-  ctx.scale(scaleX, scaleY);
-  ctx.clearRect(0, 0, viewportW, viewportH);
+  const dimsMatch =
+    cache.trW === viewportW &&
+    cache.trH === viewportH &&
+    cache.trSX === scaleX &&
+    cache.trSY === scaleY;
 
   if (!isRelayers && !isJoin) {
+    if (dimsMatch && cache.trCleared) return;
+    ctx.save();
+    ctx.scale(scaleX, scaleY);
+    ctx.clearRect(0, 0, viewportW, viewportH);
     ctx.restore();
+    cache.trW = viewportW;
+    cache.trH = viewportH;
+    cache.trSX = scaleX;
+    cache.trSY = scaleY;
+    cache.trCleared = true;
     return;
   }
 
@@ -718,9 +894,28 @@ export function drawTransitionDiamond(
   );
 
   if (alpha <= 0.001 || side <= 0.5) {
+    if (dimsMatch && cache.trCleared) return;
+    ctx.save();
+    ctx.scale(scaleX, scaleY);
+    ctx.clearRect(0, 0, viewportW, viewportH);
     ctx.restore();
+    cache.trW = viewportW;
+    cache.trH = viewportH;
+    cache.trSX = scaleX;
+    cache.trSY = scaleY;
+    cache.trCleared = true;
     return;
   }
+
+  cache.trW = viewportW;
+  cache.trH = viewportH;
+  cache.trSX = scaleX;
+  cache.trSY = scaleY;
+  cache.trCleared = false;
+
+  ctx.save();
+  ctx.scale(scaleX, scaleY);
+  ctx.clearRect(0, 0, viewportW, viewportH);
 
   ctx.translate(viewportW * 0.5, viewportH * 0.5);
   ctx.rotate(Math.PI * 0.25);
@@ -728,7 +923,7 @@ export function drawTransitionDiamond(
   const tail = Math.max(32, halfSide * 0.34);
   const span = halfSide + tail;
 
-  // Par de linhas guias paralelas verticais (no referencial rotacionado a 45°)
+  // Par de linhas guias paralelas verticais em 1 único stroke batch
   const gradV = ctx.createLinearGradient(0, -span, 0, span);
   gradV.addColorStop(0, `rgba(${IVORY_SILVER_RGB}, 0)`);
   gradV.addColorStop(0.22, `rgba(${IVORY_SILVER_RGB}, ${alpha})`);
@@ -737,18 +932,14 @@ export function drawTransitionDiamond(
 
   ctx.strokeStyle = gradV;
   ctx.lineWidth = 0.9;
-
   ctx.beginPath();
   ctx.moveTo(-halfSide, -span);
   ctx.lineTo(-halfSide, span);
-  ctx.stroke();
-
-  ctx.beginPath();
   ctx.moveTo(halfSide, -span);
   ctx.lineTo(halfSide, span);
   ctx.stroke();
 
-  // Par de linhas guias paralelas horizontais (no referencial rotacionado a 45°)
+  // Par de linhas guias paralelas horizontais em 1 único stroke batch
   const gradH = ctx.createLinearGradient(-span, 0, span, 0);
   gradH.addColorStop(0, `rgba(${IVORY_SILVER_RGB}, 0)`);
   gradH.addColorStop(0.22, `rgba(${IVORY_SILVER_RGB}, ${alpha})`);
@@ -756,13 +947,9 @@ export function drawTransitionDiamond(
   gradH.addColorStop(1, `rgba(${IVORY_SILVER_RGB}, 0)`);
 
   ctx.strokeStyle = gradH;
-
   ctx.beginPath();
   ctx.moveTo(-span, -halfSide);
   ctx.lineTo(span, -halfSide);
-  ctx.stroke();
-
-  ctx.beginPath();
   ctx.moveTo(-span, halfSide);
   ctx.lineTo(span, halfSide);
   ctx.stroke();

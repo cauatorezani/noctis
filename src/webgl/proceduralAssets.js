@@ -51,26 +51,30 @@ function smoothstep(e0, e1, x) {
   return t * t * (3 - 2 * t);
 }
 
-// Fast deterministic 2D & periodic-lattice gradient noise
-function hash2i(ix, iy, seed = 1337) {
-  let h = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
-  h = (h ^ (h >>> 13)) | 0;
-  h = Math.imul(h, 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
+// Fast deterministic 2D & periodic-lattice gradient noise (flat typed tables, zero heap allocations)
+const GRAD2_X = new Float64Array([
+  1, -1, 0, 0,
+  0.70710678, -0.70710678, 0.70710678, -0.70710678,
+  0.92387953, -0.92387953, 0.38268343, -0.38268343
+]);
+const GRAD2_Y = new Float64Array([
+  0, 0, 1, -1,
+  0.70710678, 0.70710678, -0.70710678, -0.70710678,
+  0.38268343, 0.38268343, 0.92387953, -0.92387953
+]);
 
-const GRAD2 = [
-  [1, 0], [-1, 0], [0, 1], [0, -1],
-  [0.70710678, 0.70710678], [-0.70710678, 0.70710678],
-  [0.70710678, -0.70710678], [-0.70710678, -0.70710678],
-  [0.92387953, 0.38268343], [-0.92387953, 0.38268343],
-  [0.38268343, 0.92387953], [-0.38268343, -0.92387953]
-];
-
-function gradDot2(ix, iy, fx, fy, seed) {
-  const idx = Math.floor(hash2i(ix, iy, seed) * 12) % 12;
-  const g = GRAD2[idx];
-  return g[0] * fx + g[1] * fy;
+// Precomputed 8-bit-exact power LUTs for [0..1] shading loops (avoids millions of libm Math.pow calls)
+const POW_LUT_SIZE = 256;
+const POW_09_LUT = new Float32Array(POW_LUT_SIZE + 1);
+const POW_12_LUT = new Float32Array(POW_LUT_SIZE + 1);
+const POW_13_LUT = new Float32Array(POW_LUT_SIZE + 1);
+const POW_145_LUT = new Float32Array(POW_LUT_SIZE + 1);
+for (let i = 0; i <= POW_LUT_SIZE; i++) {
+  const t = i / POW_LUT_SIZE;
+  POW_09_LUT[i] = Math.pow(t, 0.9);
+  POW_12_LUT[i] = Math.pow(t, 1.2);
+  POW_13_LUT[i] = Math.pow(t, 1.3);
+  POW_145_LUT[i] = Math.pow(t, 1.45);
 }
 
 function noise2D(x, y, seed = 101) {
@@ -80,11 +84,38 @@ function noise2D(x, y, seed = 101) {
   const fy = y - iy;
   const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
   const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
-  const n00 = gradDot2(ix, iy, fx, fy, seed);
-  const n10 = gradDot2(ix + 1, iy, fx - 1, fy, seed);
-  const n01 = gradDot2(ix, iy + 1, fx, fy - 1, seed);
-  const n11 = gradDot2(ix + 1, iy + 1, fx - 1, fy - 1, seed);
-  return mix(mix(n00, n10, u), mix(n01, n11, u), v) * 1.4142;
+  const fx1 = fx - 1;
+  const fy1 = fy - 1;
+
+  const hs = Math.imul(seed, 1442695041);
+  const hx0 = (Math.imul(ix, 374761393) + hs) | 0;
+  const hx1 = (hx0 + 374761393) | 0;
+  const hy0 = Math.imul(iy, 668265263);
+  const hy1 = (hy0 + 668265263) | 0;
+
+  let h = (hx0 + hy0) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  let idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n00 = GRAD2_X[idx] * fx + GRAD2_Y[idx] * fy;
+
+  h = (hx1 + hy0) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n10 = GRAD2_X[idx] * fx1 + GRAD2_Y[idx] * fy;
+
+  h = (hx0 + hy1) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n01 = GRAD2_X[idx] * fx + GRAD2_Y[idx] * fy1;
+
+  h = (hx1 + hy1) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n11 = GRAD2_X[idx] * fx1 + GRAD2_Y[idx] * fy1;
+
+  const a = n00 + (n10 - n00) * u;
+  const b = n01 + (n11 - n01) * u;
+  return (a + (b - a) * v) * 1.4142;
 }
 
 function periodicNoise2D(u, v, periodX, periodY, seed = 202) {
@@ -96,47 +127,88 @@ function periodicNoise2D(u, v, periodX, periodY, seed = 202) {
   const fy = y - iy;
   const uu = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
   const vv = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
-  const wx0 = ((ix % periodX) + periodX) % periodX;
-  const wx1 = (wx0 + 1) % periodX;
-  const wy0 = ((iy % periodY) + periodY) % periodY;
-  const wy1 = (wy0 + 1) % periodY;
-  const n00 = gradDot2(wx0, wy0, fx, fy, seed);
-  const n10 = gradDot2(wx1, wy0, fx - 1, fy, seed);
-  const n01 = gradDot2(wx0, wy1, fx, fy - 1, seed);
-  const n11 = gradDot2(wx1, wy1, fx - 1, fy - 1, seed);
-  return mix(mix(n00, n10, uu), mix(n01, n11, uu), vv) * 1.4142;
+  const fx1 = fx - 1;
+  const fy1 = fy - 1;
+
+  let wx0 = ix % periodX;
+  if (wx0 < 0) wx0 += periodX;
+  const wx1 = wx0 + 1 === periodX ? 0 : wx0 + 1;
+
+  let wy0 = iy % periodY;
+  if (wy0 < 0) wy0 += periodY;
+  const wy1 = wy0 + 1 === periodY ? 0 : wy0 + 1;
+
+  const hs = Math.imul(seed, 1442695041);
+  const hx0 = (Math.imul(wx0, 374761393) + hs) | 0;
+  const hx1 = (Math.imul(wx1, 374761393) + hs) | 0;
+  const hy0 = Math.imul(wy0, 668265263);
+  const hy1 = Math.imul(wy1, 668265263);
+
+  let h = (hx0 + hy0) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  let idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n00 = GRAD2_X[idx] * fx + GRAD2_Y[idx] * fy;
+
+  h = (hx1 + hy0) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n10 = GRAD2_X[idx] * fx1 + GRAD2_Y[idx] * fy;
+
+  h = (hx0 + hy1) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n01 = GRAD2_X[idx] * fx + GRAD2_Y[idx] * fy1;
+
+  h = (hx1 + hy1) | 0;
+  h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177);
+  idx = Math.imul((h ^ (h >>> 16)) >>> 16, 12) >>> 16;
+  const n11 = GRAD2_X[idx] * fx1 + GRAD2_Y[idx] * fy1;
+
+  const a = n00 + (n10 - n00) * uu;
+  const b = n01 + (n11 - n01) * uu;
+  return (a + (b - a) * vv) * 1.4142;
 }
 
 function fbm2(x, y, octaves = 5, seed = 101, lacunarity = 2.03, gain = 0.5) {
   let sum = 0;
   let amp = 0.5;
-  let freq = 1;
   let norm = 0;
+  let px = x;
+  let py = y;
+  let s = seed;
   for (let i = 0; i < octaves; i++) {
-    sum += amp * noise2D(x * freq, y * freq, seed + i * 37);
+    sum += amp * noise2D(px, py, s);
     norm += amp;
-    freq *= lacunarity;
+    px *= lacunarity;
+    py *= lacunarity;
     amp *= gain;
+    s += 37;
   }
-  return sum / (norm || 1);
+  return sum / norm;
 }
 
 function ridged2(x, y, octaves = 5, seed = 303) {
   let sum = 0;
   let amp = 0.5;
-  let freq = 1;
   let weight = 1;
   let norm = 0;
+  let px = x;
+  let py = y;
+  let s = seed;
   for (let i = 0; i < octaves; i++) {
-    let n = 1 - Math.abs(noise2D(x * freq, y * freq, seed + i * 53));
+    const raw = noise2D(px, py, s);
+    let n = 1 - (raw < 0 ? -raw : raw);
     n = n * n * weight;
-    weight = clamp(n * 1.85, 0.15, 1);
+    const wNext = n * 1.85;
+    weight = wNext < 0.15 ? 0.15 : wNext > 1 ? 1 : wNext;
     sum += n * amp;
     norm += amp;
-    freq *= 2.07;
+    px *= 2.07;
+    py *= 2.07;
     amp *= 0.5;
+    s += 53;
   }
-  return sum / (norm || 1);
+  return sum / norm;
 }
 
 function periodicFbm2(u, v, basePeriod = 4, octaves = 5, seed = 404) {
@@ -144,13 +216,15 @@ function periodicFbm2(u, v, basePeriod = 4, octaves = 5, seed = 404) {
   let amp = 0.5;
   let p = basePeriod;
   let norm = 0;
+  let s = seed;
   for (let i = 0; i < octaves; i++) {
-    sum += amp * periodicNoise2D(u, v, p, p, seed + i * 41);
+    sum += amp * periodicNoise2D(u, v, p, p, s);
     norm += amp;
-    p *= 2;
+    p <<= 1;
     amp *= 0.52;
+    s += 41;
   }
-  return sum / (norm || 1);
+  return sum / norm;
 }
 
 function createRGBA2DTexture(data, width, height, {
@@ -194,8 +268,17 @@ const RAVINE_CONTROL_POINTS = [
   new Vector3(145, -14, -2760)
 ];
 
+const RAVINE_LUT_LEN = 512;
 let _ravineCurve = null;
-let _ravineLUT = null;
+let _ravineZ = null;
+let _ravineU = null;
+let _ravineX = null;
+let _ravineY = null;
+
+// Zero-allocation scalar out slots for sampleRavineInto
+let _rvU = 0;
+let _rvX = 0;
+let _rvY = 0;
 
 function getRavineCurve() {
   if (!_ravineCurve) {
@@ -204,37 +287,64 @@ function getRavineCurve() {
   return _ravineCurve;
 }
 
-function sampleRavineByZ(z) {
-  if (!_ravineLUT) {
-    const curve = getRavineCurve();
-    const N = 512;
-    _ravineLUT = new Array(N);
-    for (let i = 0; i < N; i++) {
-      const u = i / (N - 1);
-      const pt = curve.getPoint(u);
-      _ravineLUT[i] = { u, x: pt.x, y: pt.y, z: pt.z };
-    }
-    _ravineLUT.sort((a, b) => a.z - b.z);
+function ensureRavineLUT() {
+  if (_ravineZ) return;
+  const curve = getRavineCurve();
+  const N = RAVINE_LUT_LEN;
+  const tmp = new Array(N);
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1);
+    const pt = curve.getPoint(u);
+    tmp[i] = { u, x: pt.x, y: pt.y, z: pt.z };
   }
-  const lut = _ravineLUT;
-  if (z <= lut[0].z) return lut[0];
-  if (z >= lut[lut.length - 1].z) return lut[lut.length - 1];
+  tmp.sort((a, b) => a.z - b.z);
+  _ravineZ = new Float64Array(N);
+  _ravineU = new Float64Array(N);
+  _ravineX = new Float64Array(N);
+  _ravineY = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    _ravineZ[i] = tmp[i].z;
+    _ravineU[i] = tmp[i].u;
+    _ravineX[i] = tmp[i].x;
+    _ravineY[i] = tmp[i].y;
+  }
+}
+
+function sampleRavineInto(z) {
+  if (!_ravineZ) ensureRavineLUT();
+  const zArr = _ravineZ;
+  const last = RAVINE_LUT_LEN - 1;
+  if (z <= zArr[0]) {
+    _rvU = _ravineU[0];
+    _rvX = _ravineX[0];
+    _rvY = _ravineY[0];
+    return;
+  }
+  if (z >= zArr[last]) {
+    _rvU = _ravineU[last];
+    _rvX = _ravineX[last];
+    _rvY = _ravineY[last];
+    return;
+  }
   let lo = 0;
-  let hi = lut.length - 1;
+  let hi = last;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (lut[mid].z <= z) lo = mid;
+    if (zArr[mid] <= z) lo = mid;
     else hi = mid;
   }
-  const a = lut[lo];
-  const b = lut[hi];
-  const t = saturate((z - a.z) / (b.z - a.z || 1e-5));
-  return {
-    u: mix(a.u, b.u, t),
-    x: mix(a.x, b.x, t),
-    y: mix(a.y, b.y, t),
-    z
-  };
+  const za = zArr[lo];
+  const dz = zArr[hi] - za;
+  const rawT = (z - za) / (dz || 1e-5);
+  const t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT;
+  _rvU = _ravineU[lo] + (_ravineU[hi] - _ravineU[lo]) * t;
+  _rvX = _ravineX[lo] + (_ravineX[hi] - _ravineX[lo]) * t;
+  _rvY = _ravineY[lo] + (_ravineY[hi] - _ravineY[lo]) * t;
+}
+
+function sampleRavineByZ(z) {
+  sampleRavineInto(z);
+  return { u: _rvU, x: _rvX, y: _rvY, z };
 }
 
 // ============================================================================
@@ -285,32 +395,44 @@ class MeshBuilder {
 // ============================================================================
 // 1. HeroMountain (Gateway Peak #1 at (0, 272, -680) with Sculpted North Dorsal Cliffs) + HeroFog
 // ============================================================================
-function evalHeroMountainHeight(x, z) {
+let _hmY = 0;
+let _hmRidge = 0;
+let _hmFineRock = 0;
+let _hmShadow = 0;
+let _hmTrail = 0;
+
+function evalHeroMountainHeightInto(x, z, rvX, rvU) {
   // Gateway Peak #1 centered at (0, 272, -680), westHorn (-355, -750), external eastHorn (+620, -690)
-  const dx0 = x / 340;
-  const dz0 = (z + 680) / 310;
+  const dx0 = x * (1 / 340);
+  const dz0 = (z + 680) * (1 / 310);
   const d0 = Math.sqrt(dx0 * dx0 + dz0 * dz0);
-  const mainCone = Math.max(0, 1 - d0 * 0.88);
-  const mainPeak = Math.pow(mainCone, 1.55) * 442;
+  const mainCone = d0 < 1.136363636 ? Math.max(0, 1 - d0 * 0.88) : 0;
+  const mainPeak = mainCone > 0 ? Math.pow(mainCone, 1.55) * 442 : 0;
 
-  const dxL = (x + 355) / 295;
-  const dzL = (z + 750) / 275;
-  const westHorn = Math.pow(Math.max(0, 1 - Math.hypot(dxL, dzL) * 0.95), 1.7) * 285;
+  const dxL = (x + 355) * (1 / 295);
+  const dzL = (z + 750) * (1 / 275);
+  const dL = Math.sqrt(dxL * dxL + dzL * dzL);
+  const westCone = 1 - dL * 0.95;
+  const westHorn = westCone > 0 ? Math.pow(westCone, 1.7) * 285 : 0;
 
-  const dxR = (x - 620) / 255;
-  const dzR = (z + 690) / 295;
-  const eastHorn = Math.pow(Math.max(0, 1 - Math.hypot(dxR, dzR) * 0.95), 1.65) * 300;
+  const dxR = (x - 620) * (1 / 255);
+  const dzR = (z + 690) * (1 / 295);
+  const dR = Math.sqrt(dxR * dxR + dzR * dzR);
+  const eastCone = 1 - dR * 0.95;
+  const eastHorn = eastCone > 0 ? Math.pow(eastCone, 1.65) * 300 : 0;
 
   // Sculpted dorsal north crest (-55, -860) creating dramatic rear glacial cliffs when passing behind HeroMountain
-  const dxN = (x + 55) / 260;
-  const dzN = (z + 860) / 170;
-  const northCone = Math.max(0, 1 - Math.hypot(dxN, dzN) * 0.92);
-  const northRidge = Math.pow(northCone, 1.48) * 325;
+  const dxN = (x + 55) * (1 / 260);
+  const dzN = (z + 860) * (1 / 170);
+  const dN = Math.sqrt(dxN * dxN + dzN * dzN);
+  const northCone = dN < 1.086956522 ? Math.max(0, 1 - dN * 0.92) : 0;
+  const northRidge = northCone > 0 ? Math.pow(northCone, 1.48) * 325 : 0;
 
   // Wide outer canyon shoulders pushed outside the eastern pass
   const shoulderZ = smoothstep(-980, -450, z) * (1 - smoothstep(-220, -100, z));
   const shoulderAnchorX = x < 0 ? -480 : 635;
-  const shoulderX = Math.exp(-Math.pow((x - shoulderAnchorX) / 205, 2));
+  const sdX = (x - shoulderAnchorX) * (1 / 205);
+  const shoulderX = Math.exp(-(sdX * sdX));
   const canyonShoulders = shoulderZ * shoulderX * 155;
 
   // Ridged glacial arêtes & FBM rock erosion
@@ -335,27 +457,33 @@ function evalHeroMountainHeight(x, z) {
   y += baseFbm * 36;
 
   // Wide curved alpine pass along sampleRavineByZ(z) curving around & behind HeroMountain
-  const rv = sampleRavineByZ(z);
-  const distToPass = Math.abs(x - rv.x);
-  const innerHalf = 108;
-  const outerHalf = 205;
-  const carveProfile = 1 - smoothstep(innerHalf, outerHalf, distToPass);
+  const distToPass = Math.abs(x - rvX);
+  const carveProfile = 1 - smoothstep(108, 205, distToPass);
   const passFloorY = mix(-96, -116, smoothstep(-1120, -100, z)) - fineRock * 8;
   y = mix(y, Math.min(y, passFloorY), carveProfile);
   const shadowmask = 1 - smoothstep(46, 170, distToPass);
-  const trailRatio = rv.u;
 
   // Seamless perimeter skirt drop-off to -280 (-780..+820, Z: -1180..-90) merging cleanly into SC_01_MOUNTAIN_RIDGE
   const edgeFadeX = x < 0 ? smoothstep(780, 580, -x) : smoothstep(820, 650, x);
   const edgeFadeZ = smoothstep(-1180, -1020, z) * smoothstep(-90, -190, z);
   y = mix(-280, y, edgeFadeX * edgeFadeZ);
 
+  _hmY = clamp(y, -280, 278);
+  _hmRidge = ridge;
+  _hmFineRock = fineRock;
+  _hmShadow = saturate(shadowmask);
+  _hmTrail = saturate(rvU);
+}
+
+function evalHeroMountainHeight(x, z) {
+  sampleRavineInto(z);
+  evalHeroMountainHeightInto(x, z, _rvX, _rvU);
   return {
-    y: clamp(y, -280, 278),
-    ridge,
-    fineRock,
-    shadowmask: saturate(shadowmask),
-    trailRatio: saturate(trailRatio)
+    y: _hmY,
+    ridge: _hmRidge,
+    fineRock: _hmFineRock,
+    shadowmask: _hmShadow,
+    trailRatio: _hmTrail
   };
 }
 
@@ -380,60 +508,66 @@ function buildHeroMountainGeometry() {
   for (let iz = 0; iz < rows; iz++) {
     const v = iz / segZ;
     const z = mix(minZ, maxZ, v);
+    sampleRavineInto(z);
+    const rvX = _rvX;
+    const rvU = _rvU;
+    const rowBase = iz * cols;
+    const uvV = 1 - v;
     for (let ix = 0; ix < cols; ix++) {
       const u = ix / segX;
       const x = mix(minX, maxX, u);
-      const idx = iz * cols + ix;
-      const sample = evalHeroMountainHeight(x, z);
+      const idx = rowBase + ix;
+      evalHeroMountainHeightInto(x, z, rvX, rvU);
 
       positions[idx * 3] = x;
-      positions[idx * 3 + 1] = sample.y;
+      positions[idx * 3 + 1] = _hmY;
       positions[idx * 3 + 2] = z;
 
       uvs[idx * 2] = u;
-      uvs[idx * 2 + 1] = 1 - v;
+      uvs[idx * 2 + 1] = uvV;
 
-      shadowmasks[idx] = sample.shadowmask;
-      trailRatios[idx] = sample.trailRatio;
+      shadowmasks[idx] = _hmShadow;
+      trailRatios[idx] = _hmTrail;
     }
   }
 
   // Analytical grid finite-difference normals for crisp rock facets
   for (let iz = 0; iz < rows; iz++) {
-    const iz0 = Math.max(0, iz - 1);
-    const iz1 = Math.min(segZ, iz + 1);
+    const iz0 = iz > 0 ? iz - 1 : 0;
+    const iz1 = iz < segZ ? iz + 1 : segZ;
+    const rowBase = iz * cols;
+    const row0 = iz0 * cols;
+    const row1 = iz1 * cols;
     for (let ix = 0; ix < cols; ix++) {
-      const ix0 = Math.max(0, ix - 1);
-      const ix1 = Math.min(segX, ix + 1);
-      const idx = iz * cols + ix;
+      const ix0 = ix > 0 ? ix - 1 : 0;
+      const ix1 = ix < segX ? ix + 1 : segX;
+      const idx = rowBase + ix;
 
-      const xL = positions[(iz * cols + ix0) * 3];
-      const yL = positions[(iz * cols + ix0) * 3 + 1];
-      const xR = positions[(iz * cols + ix1) * 3];
-      const yR = positions[(iz * cols + ix1) * 3 + 1];
+      const xL = positions[(rowBase + ix0) * 3];
+      const yL = positions[(rowBase + ix0) * 3 + 1];
+      const xR = positions[(rowBase + ix1) * 3];
+      const yR = positions[(rowBase + ix1) * 3 + 1];
 
-      const zU = positions[(iz0 * cols + ix) * 3 + 2];
-      const yU = positions[(iz0 * cols + ix) * 3 + 1];
-      const zD = positions[(iz1 * cols + ix) * 3 + 2];
-      const yD = positions[(iz1 * cols + ix) * 3 + 1];
+      const zU = positions[(row0 + ix) * 3 + 2];
+      const yU = positions[(row0 + ix) * 3 + 1];
+      const zD = positions[(row1 + ix) * 3 + 2];
+      const yD = positions[(row1 + ix) * 3 + 1];
 
       const dydx = (yR - yL) / (xR - xL || 1);
       const dydz = (yD - yU) / (zD - zU || 1);
-      const nx = -dydx;
-      const ny = 1;
-      const nz = -dydz;
-      const inv = 1 / Math.hypot(nx, ny, nz);
-      normals[idx * 3] = nx * inv;
-      normals[idx * 3 + 1] = ny * inv;
-      normals[idx * 3 + 2] = nz * inv;
+      const inv = 1 / Math.sqrt(dydx * dydx + 1 + dydz * dydz);
+      normals[idx * 3] = -dydx * inv;
+      normals[idx * 3 + 1] = inv;
+      normals[idx * 3 + 2] = -dydz * inv;
     }
   }
 
   const indices = new Uint32Array(segX * segZ * 6);
   let ptr = 0;
   for (let iz = 0; iz < segZ; iz++) {
+    const rowBase = iz * cols;
     for (let ix = 0; ix < segX; ix++) {
-      const a = iz * cols + ix;
+      const a = rowBase + ix;
       const b = a + 1;
       const c = a + cols;
       const d = c + 1;
@@ -457,104 +591,221 @@ function buildHeroMountainGeometry() {
   return geom;
 }
 
-function buildHeroMountainTexture() {
+function createHeroMountainTextureStepper() {
   const size = 1024;
+  const coarseW = 513; // Half-res (2px spacing vs >=11px min wavelength) + full-res 1024x1024 strata
+  const coarseH = 513;
   const data = new Uint8Array(size * size * 4);
   const minX = -780;
   const maxX = 820;
   const minZ = -1180;
   const maxZ = -90;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
 
   // Moonlight from upper-east-front: L = normalize(0.58, 0.64, 0.50)
   const lx = 0.58;
   const ly = 0.64;
   const lz = 0.50;
-  const stepX = (maxX - minX) / size;
-  const stepZ = (maxZ - minZ) / size;
+  const inv2StepX = size / (2 * spanX);
+  const inv2StepZ = size / (2 * spanZ);
 
-  // Precompute heightfield at 1024x1024 for micro-normal rock strata baking
+  const coarseY = new Float32Array(coarseW * coarseH);
+  const coarseRidge = new Float32Array(coarseW * coarseH);
+  const coarseMask = new Float32Array(coarseW * coarseH);
+
   const heights = new Float32Array(size * size);
   const ridges = new Float32Array(size * size);
   const masks = new Float32Array(size * size);
 
-  for (let py = 0; py < size; py++) {
-    // flipY = true -> row py corresponds to v = 1 - py/(size-1) -> grid v_grid = py/(size-1)
-    const vGrid = py / (size - 1);
-    const z = mix(minZ, maxZ, vGrid);
-    for (let px = 0; px < size; px++) {
-      const u = px / (size - 1);
-      const x = mix(minX, maxX, u);
-      const h = evalHeroMountainHeight(x, z);
-      const strata = ridged2(x * 0.028, z * 0.028 + h.y * 0.014, 3, 907);
-      const idx = py * size + px;
-      heights[idx] = h.y + (strata - 0.45) * 4.2;
-      ridges[idx] = h.ridge * 0.65 + strata * 0.35;
-      masks[idx] = h.shadowmask;
+  let phase = 0; // 0: coarse heightfield, 1: full-res strata + reconstruct, 2: normals + shade
+  let cursor = 0;
+  let result = null;
+
+  return {
+    step(deadline) {
+      if (result) return true;
+
+      if (phase === 0) {
+        const invCoarse = 1 / (coarseW - 1);
+        while (cursor < coarseH) {
+          const gyEnd = Math.min(coarseH, cursor + 16);
+          for (let gy = cursor; gy < gyEnd; gy++) {
+            const z = minZ + spanZ * (gy * invCoarse);
+            sampleRavineInto(z);
+            const rvX = _rvX;
+            const rvU = _rvU;
+            const rowOff = gy * coarseW;
+            for (let gx = 0; gx < coarseW; gx++) {
+              const x = minX + spanX * (gx * invCoarse);
+              evalHeroMountainHeightInto(x, z, rvX, rvU);
+              const ci = rowOff + gx;
+              coarseY[ci] = _hmY;
+              coarseRidge[ci] = _hmRidge;
+              coarseMask[ci] = _hmShadow;
+            }
+          }
+          cursor = gyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        phase = 1;
+        cursor = 0;
+      }
+
+      if (phase === 1) {
+        const invSize = 1 / (size - 1);
+        const scaleToCoarse = (coarseW - 1) * invSize;
+        while (cursor < size) {
+          const pyEnd = Math.min(size, cursor + 32);
+          for (let py = cursor; py < pyEnd; py++) {
+            const fy = py * scaleToCoarse;
+            const gy0 = fy | 0;
+            const gy1 = gy0 + 1 < coarseH ? gy0 + 1 : gy0;
+            const ty = fy - gy0;
+            const row0 = gy0 * coarseW;
+            const row1 = gy1 * coarseW;
+            const z = minZ + spanZ * (py * invSize);
+            const zStrataBase = z * 0.028;
+            const outRow = py * size;
+
+            for (let px = 0; px < size; px++) {
+              const fx = px * scaleToCoarse;
+              const gx0 = fx | 0;
+              const gx1 = gx0 + 1 < coarseW ? gx0 + 1 : gx0;
+              const tx = fx - gx0;
+
+              const i00 = row0 + gx0;
+              const i10 = row0 + gx1;
+              const i01 = row1 + gx0;
+              const i11 = row1 + gx1;
+
+              const y0 = coarseY[i00] + (coarseY[i10] - coarseY[i00]) * tx;
+              const y1 = coarseY[i01] + (coarseY[i11] - coarseY[i01]) * tx;
+              const hy = y0 + (y1 - y0) * ty;
+
+              const r0 = coarseRidge[i00] + (coarseRidge[i10] - coarseRidge[i00]) * tx;
+              const r1 = coarseRidge[i01] + (coarseRidge[i11] - coarseRidge[i01]) * tx;
+              const hRidge = r0 + (r1 - r0) * ty;
+
+              const m0 = coarseMask[i00] + (coarseMask[i10] - coarseMask[i00]) * tx;
+              const m1 = coarseMask[i01] + (coarseMask[i11] - coarseMask[i01]) * tx;
+              const hMask = m0 + (m1 - m0) * ty;
+
+              const x = minX + spanX * (px * invSize);
+              const strata = ridged2(x * 0.028, zStrataBase + hy * 0.014, 3, 907);
+              const idx = outRow + px;
+              heights[idx] = hy + (strata - 0.45) * 4.2;
+              ridges[idx] = hRidge * 0.65 + strata * 0.35;
+              masks[idx] = hMask;
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        phase = 2;
+        cursor = 0;
+      }
+
+      if (phase === 2) {
+        while (cursor < size) {
+          const pyEnd = Math.min(size, cursor + 64);
+          for (let py = cursor; py < pyEnd; py++) {
+            const py0 = py > 0 ? py - 1 : 0;
+            const py1 = py + 1 < size ? py + 1 : size - 1;
+            const rowOff = py * size;
+            const rowUp = py0 * size;
+            const rowDn = py1 * size;
+            const mossY = py * 0.04;
+
+            for (let px = 0; px < size; px++) {
+              const px0 = px > 0 ? px - 1 : 0;
+              const px1 = px + 1 < size ? px + 1 : size - 1;
+              const idx = rowOff + px;
+              const y = heights[idx];
+
+              const dx = (heights[rowOff + px1] - heights[rowOff + px0]) * inv2StepX;
+              const dz = (heights[rowDn + px] - heights[rowUp + px]) * inv2StepZ;
+              const invN = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+              const nx = -dx * invN;
+              const ny = invN;
+              const nz = -dz * invN;
+
+              // Primary front-east moonlight + north & west/northwest lunar sky-bounce for crisp strata from every angle
+              const ndl = saturate(nx * lx + ny * ly + nz * lz);
+              const ndlBack = saturate(-nx * 0.32 + ny * 0.72 - nz * 0.61) * 0.48;
+              const ndlWest = saturate(-nx * 0.66 + ny * 0.50 + nz * 0.56) * 0.44;
+              const effNdl = ndl > ndlBack ? (ndl > ndlWest ? ndl : ndlWest) : (ndlBack > ndlWest ? ndlBack : ndlWest);
+
+              const rimWest = saturate(-nx * 0.6 + ny * 0.35);
+              const slope = 1 - ny;
+              const alt = smoothstep(-220, 268, y);
+              const crest = saturate((ridges[idx] - 0.38) * 2.1);
+              const snowMask = saturate(
+                smoothstep(65, 210, y) * smoothstep(0.58, 0.16, slope) +
+                crest * smoothstep(95, 250, y) * 0.55
+              );
+              const ravine = masks[idx];
+              const moss = ravine > 0.001
+                ? saturate(ravine * smoothstep(0.55, 0.12, slope) * (0.5 + 0.5 * noise2D(px * 0.04, mossY, 1201)))
+                : 0;
+
+              // Deep indigo-obsidian shadow basalt -> lunar slate -> silver-blue moonlit frost
+              const baseT = alt * 0.6 + rimWest * 0.4;
+              let r = 7 + 19 * baseT;
+              let g = 13 + 32 * baseT;
+              let b = 29 + 53 * (alt * 0.65 + rimWest * 0.35);
+
+              const litRock = saturate(effNdl * Math.sqrt(Math.sqrt(effNdl)) * (0.65 + 0.55 * crest));
+              r += (122 - r) * litRock;
+              g += (158 - g) * litRock;
+              b += (214 - b) * litRock;
+
+              // Crisp silver-blue lunar snow & frost highlights on both eastern and dorsal north arêtes
+              if (snowMask > 0.001) {
+                const snowLight = saturate(snowMask * (0.38 + 0.72 * POW_09_LUT[(effNdl * 256 + 0.5) | 0]));
+                r += (206 - r) * snowLight;
+                g += (229 - g) * snowLight;
+                b += (255 - b) * snowLight;
+              }
+
+              // Subtle nocturnal lunar slate-indigo mineral tint inside ravine crevices
+              if (moss > 0.001) {
+                r += (24 - r) * (moss * 0.34);
+                g += (74 - g) * (moss * 0.36);
+                b += (128 - b) * (moss * 0.42);
+              }
+
+              // Ambient occlusion in deep gorge
+              const ao = 1 - ravine * 0.28 * (1 - crest * 0.5);
+              const o = idx << 2;
+              const cr = (r * ao + 0.5) | 0;
+              const cg = (g * ao + 0.5) | 0;
+              const cb = (b * ao + 0.5) | 0;
+              data[o] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+              data[o + 1] = cg < 0 ? 0 : cg > 255 ? 255 : cg;
+              data[o + 2] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+              data[o + 3] = 255;
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        result = createRGBA2DTexture(data, size, size, { srgb: true, mipmaps: true, flipY: true });
+        return true;
+      }
+
+      return true;
+    },
+    getResult() {
+      return result;
     }
-  }
+  };
+}
 
-  for (let py = 0; py < size; py++) {
-    const py0 = Math.max(0, py - 1);
-    const py1 = Math.min(size - 1, py + 1);
-    for (let px = 0; px < size; px++) {
-      const px0 = Math.max(0, px - 1);
-      const px1 = Math.min(size - 1, px + 1);
-      const idx = py * size + px;
-      const y = heights[idx];
-
-      const dx = (heights[py * size + px1] - heights[py * size + px0]) / (2 * stepX);
-      const dz = (heights[py1 * size + px] - heights[py0 * size + px]) / (2 * stepZ);
-      const invN = 1 / Math.hypot(-dx, 1, -dz);
-      const nx = -dx * invN;
-      const ny = invN;
-      const nz = -dz * invN;
-
-      // Primary front-east moonlight + north & west/northwest lunar sky-bounce for crisp strata from every angle
-      const ndl = saturate(nx * lx + ny * ly + nz * lz);
-      const ndlBack = saturate(-nx * 0.32 + ny * 0.72 - nz * 0.61) * 0.48;
-      const ndlWest = saturate(-nx * 0.66 + ny * 0.50 + nz * 0.56) * 0.44;
-      const effNdl = Math.max(ndl, ndlBack, ndlWest);
-
-      const rimWest = saturate(-nx * 0.6 + ny * 0.35);
-      const slope = 1 - ny;
-      const alt = smoothstep(-220, 268, y);
-      const crest = saturate((ridges[idx] - 0.38) * 2.1);
-      const snowMask = saturate(smoothstep(65, 210, y) * smoothstep(0.58, 0.16, slope) + crest * smoothstep(95, 250, y) * 0.55);
-      const ravine = masks[idx];
-      const moss = saturate(ravine * smoothstep(0.55, 0.12, slope) * (0.5 + 0.5 * noise2D(px * 0.04, py * 0.04, 1201)));
-
-      // Deep indigo-obsidian shadow basalt -> lunar slate -> silver-blue moonlit frost
-      let r = mix(7, 26, alt * 0.6 + rimWest * 0.4);
-      let g = mix(13, 45, alt * 0.6 + rimWest * 0.4);
-      let b = mix(29, 82, alt * 0.65 + rimWest * 0.35);
-
-      const litRock = Math.pow(effNdl, 1.25) * (0.65 + 0.55 * crest);
-      r = mix(r, 122, saturate(litRock));
-      g = mix(g, 158, saturate(litRock));
-      b = mix(b, 214, saturate(litRock));
-
-      // Crisp silver-blue lunar snow & frost highlights on both eastern and dorsal north arêtes
-      const snowLight = snowMask * (0.38 + 0.72 * Math.pow(effNdl, 0.9));
-      r = mix(r, 206, saturate(snowLight));
-      g = mix(g, 229, saturate(snowLight));
-      b = mix(b, 255, saturate(snowLight));
-
-      // Subtle nocturnal lunar slate-indigo mineral tint inside ravine crevices
-      r = mix(r, 24, moss * 0.34);
-      g = mix(g, 74, moss * 0.36);
-      b = mix(b, 128, moss * 0.42);
-
-      // Ambient occlusion in deep gorge
-      const ao = 1 - ravine * 0.28 * (1 - crest * 0.5);
-      const o = idx * 4;
-      data[o] = clamp(Math.round(r * ao), 0, 255);
-      data[o + 1] = clamp(Math.round(g * ao), 0, 255);
-      data[o + 2] = clamp(Math.round(b * ao), 0, 255);
-      data[o + 3] = 255;
-    }
-  }
-
-  return createRGBA2DTexture(data, size, size, { srgb: true, mipmaps: true, flipY: true });
+function buildHeroMountainTexture() {
+  const stepper = createHeroMountainTextureStepper();
+  stepper.step(0);
+  return stepper.getResult();
 }
 
 function buildHeroFogGeometry() {
@@ -584,7 +835,8 @@ function buildHeroFogGeometry() {
     const tLayer = r / (ribbonCount - 1);
     const zCenter = mix(-2480, -210, tLayer) + (rand() - 0.5) * 45;
     const spanX = mix(460, 340, tLayer) * (0.85 + rand() * 0.3);
-    const xOffset = sampleRavineByZ(zCenter).x + (rand() - 0.5) * 260;
+    sampleRavineInto(zCenter);
+    const xOffset = _rvX + (rand() - 0.5) * 260;
     const ribbonHalfH = mix(18, 13, tLayer) * (0.85 + rand() * 0.3);
     const randLift = rand() * 14;
     const driftDir = r % 2 === 0 ? 1 : -1;
@@ -622,7 +874,7 @@ function buildHeroFogGeometry() {
         const nx = Math.sin(arcAngle) * 0.22;
         const ny = 0.38 + (fv - 0.5) * 0.25;
         const nz = 0.90;
-        const invN = 1 / Math.hypot(nx, ny, nz);
+        const invN = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
 
         positions[vPtr * 3] = px;
         positions[vPtr * 3 + 1] = py;
@@ -673,45 +925,135 @@ function buildHeroFogGeometry() {
   return geom;
 }
 
-function buildHeroFogTexture() {
+function createHeroFogTextureStepper() {
   const size = 512;
+  const warpSize = 256; // Low-frequency domain warp (period 3..12 -> 42px wavelength)
+  const warpXGrid = new Float32Array(warpSize * warpSize);
+  const warpYGrid = new Float32Array(warpSize * warpSize);
   const data = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const wx = periodicFbm2(u, v, 3, 3, 1401) * 0.12;
-      const wy = periodicFbm2(u + 0.37, v + 0.61, 3, 3, 1453) * 0.12;
-      const n1 = periodicFbm2(u + wx, v + wy, 4, 5, 1511);
-      const streaks = periodicFbm2((u + wx) * 1.0, (v + wy) * 2.0, 4, 4, 1571);
-      const wisp = saturate((n1 * 0.65 + streaks * 0.35) * 1.15 + 0.48);
-      const val = clamp(Math.round(Math.pow(wisp, 1.45) * 235), 0, 255);
-      const o = (y * size + x) * 4;
-      data[o] = val;
-      data[o + 1] = val;
-      data[o + 2] = val;
-      data[o + 3] = 255;
+  let phase = 0;
+  let cursor = 0;
+  let result = null;
+
+  return {
+    step(deadline) {
+      if (result) return true;
+
+      if (phase === 0) {
+        const invW = 1 / warpSize;
+        while (cursor < warpSize) {
+          const yEnd = Math.min(warpSize, cursor + 32);
+          for (let y = cursor; y < yEnd; y++) {
+            const v = y * invW;
+            const row = y * warpSize;
+            for (let x = 0; x < warpSize; x++) {
+              const u = x * invW;
+              warpXGrid[row + x] = periodicFbm2(u, v, 3, 3, 1401) * 0.12;
+              warpYGrid[row + x] = periodicFbm2(u + 0.37, v + 0.61, 3, 3, 1453) * 0.12;
+            }
+          }
+          cursor = yEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        phase = 1;
+        cursor = 0;
+      }
+
+      if (phase === 1) {
+        const invS = 1 / size;
+        const mask = warpSize - 1;
+        while (cursor < size) {
+          const yEnd = Math.min(size, cursor + 32);
+          for (let y = cursor; y < yEnd; y++) {
+            const v = y * invS;
+            const gy0 = y >> 1;
+            const gy1 = (gy0 + 1) & mask;
+            const ty = (y & 1) * 0.5;
+            const wRow0 = gy0 * warpSize;
+            const wRow1 = gy1 * warpSize;
+            const outRow = y * size;
+            for (let x = 0; x < size; x++) {
+              const u = x * invS;
+              const gx0 = x >> 1;
+              const gx1 = (gx0 + 1) & mask;
+              const tx = (x & 1) * 0.5;
+
+              const i00 = wRow0 + gx0;
+              const i10 = wRow0 + gx1;
+              const i01 = wRow1 + gx0;
+              const i11 = wRow1 + gx1;
+
+              const wx0 = warpXGrid[i00] + (warpXGrid[i10] - warpXGrid[i00]) * tx;
+              const wx1 = warpXGrid[i01] + (warpXGrid[i11] - warpXGrid[i01]) * tx;
+              const wx = wx0 + (wx1 - wx0) * ty;
+
+              const wy0 = warpYGrid[i00] + (warpYGrid[i10] - warpYGrid[i00]) * tx;
+              const wy1 = warpYGrid[i01] + (warpYGrid[i11] - warpYGrid[i01]) * tx;
+              const wy = wy0 + (wy1 - wy0) * ty;
+
+              const uu = u + wx;
+              const vv = v + wy;
+              const n1 = periodicFbm2(uu, vv, 4, 5, 1511);
+              const streaks = periodicFbm2(uu, vv * 2.0, 4, 4, 1571);
+              const wisp = saturate((n1 * 0.65 + streaks * 0.35) * 1.15 + 0.48);
+              const val = clamp(Math.round(Math.pow(wisp, 1.45) * 235), 0, 255);
+              const o = (outRow + x) << 2;
+              data[o] = val;
+              data[o + 1] = val;
+              data[o + 2] = val;
+              data[o + 3] = 255;
+            }
+          }
+          cursor = yEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        result = createRGBA2DTexture(data, size, size, { repeat: true, mipmaps: true });
+        return true;
+      }
+
+      return true;
+    },
+    getResult() {
+      return result;
     }
-  }
-  return createRGBA2DTexture(data, size, size, { repeat: true, mipmaps: true });
+  };
+}
+
+function buildHeroFogTexture() {
+  const stepper = createHeroFogTextureStepper();
+  stepper.step(0);
+  return stepper.getResult();
 }
 
 function buildHeroFogFlowTexture() {
   const size = 256;
+  const mask = size - 1;
   const data = new Uint8Array(size * size * 4);
-  const eps = 1 / size;
+  const pot = new Float32Array(size * size);
+  const invSize = 1 / size;
+
+  // Single-pass potential field (4x faster than 4-tap per-texel re-evaluation, bit-exact)
   for (let y = 0; y < size; y++) {
-    const v = y / size;
+    const v = y * invSize;
+    const row = y * size;
     for (let x = 0; x < size; x++) {
-      const u = x / size;
-      // Divergence-free curl flow around neutral 128
-      const pU1 = periodicFbm2(u, (v + eps) % 1, 3, 4, 1609);
-      const pU0 = periodicFbm2(u, (v - eps + 1) % 1, 3, 4, 1609);
-      const pV1 = periodicFbm2((u + eps) % 1, v, 3, 4, 1609);
-      const pV0 = periodicFbm2((u - eps + 1) % 1, v, 3, 4, 1609);
-      const curlX = clamp(((pU1 - pU0) / (2 * eps)) * 0.22 + 0.32, -1, 1);
-      const curlY = clamp((-(pV1 - pV0) / (2 * eps)) * 0.22 + 0.08, -1, 1);
-      const o = (y * size + x) * 4;
+      pot[row + x] = periodicFbm2(x * invSize, v, 3, 4, 1609);
+    }
+  }
+
+  const curlScale = (size * 0.5) * 0.22;
+  for (let y = 0; y < size; y++) {
+    const y0 = (y - 1) & mask;
+    const y1 = (y + 1) & mask;
+    const row = y * size;
+    const row0 = y0 * size;
+    const row1 = y1 * size;
+    for (let x = 0; x < size; x++) {
+      const x0 = (x - 1) & mask;
+      const x1 = (x + 1) & mask;
+      const curlX = clamp((pot[row1 + x] - pot[row0 + x]) * curlScale + 0.32, -1, 1);
+      const curlY = clamp(-(pot[row + x1] - pot[row + x0]) * curlScale + 0.08, -1, 1);
+      const o = (row + x) << 2;
       data[o] = clamp(Math.round(128 + curlX * 115), 1, 255);
       data[o + 1] = clamp(Math.round(128 + curlY * 115), 1, 255);
       data[o + 2] = 128;
@@ -724,10 +1066,16 @@ function buildHeroFogFlowTexture() {
 // ============================================================================
 // 2. Scene 1 — Distant Horizon Amphitheater, 5 Colossal Alpine Massifs, Cracks & 3.2 km Spline
 // ============================================================================
-function evalBackgroundMountainHeight(u, v) {
+let _bgX = 0;
+let _bgY = 0;
+let _bgZ = 0;
+let _bgRidge = 0;
+let _bgAlpha = 0;
+
+function evalBackgroundMountainHeightInto(u, v) {
   // Distant horizon amphitheater crowning beyond Valley 3: radius [2450..3550], Z ~ -3000..-4370
-  const ang = mix(-1.24, 1.24, u);
-  const rad = mix(2450, 3550, v);
+  const ang = -1.24 + 2.48 * u;
+  const rad = 2450 + 1100 * v;
   const x = Math.sin(ang) * rad * 1.15;
   const z = -Math.cos(ang) * rad - 820;
 
@@ -738,7 +1086,11 @@ function evalBackgroundMountainHeight(u, v) {
 
   const y = -280 + (145 + ridge * 475 + macro * 115) * depthEnvelope * centralDip;
   const alpha = smoothstep(-275, -135, y) * smoothstep(0.0, 0.14, v);
-  return { x, y: clamp(y, -280, 420), z, ridge, alpha };
+  _bgX = x;
+  _bgY = clamp(y, -280, 420);
+  _bgZ = z;
+  _bgRidge = ridge;
+  _bgAlpha = alpha;
 }
 
 function buildBackgroundMountainsGeometry() {
@@ -757,24 +1109,27 @@ function buildBackgroundMountainsGeometry() {
 
   for (let iv = 0; iv < rows; iv++) {
     const v = iv / segV;
+    const uvV = 1 - v;
+    const rowBase = iv * cols;
     for (let iu = 0; iu < cols; iu++) {
       const u = iu / segU;
-      const idx = iv * cols + iu;
-      const s = evalBackgroundMountainHeight(u, v);
-      positions[idx * 3] = s.x;
-      positions[idx * 3 + 1] = s.y;
-      positions[idx * 3 + 2] = s.z;
+      const idx = rowBase + iu;
+      evalBackgroundMountainHeightInto(u, v);
+      positions[idx * 3] = _bgX;
+      positions[idx * 3 + 1] = _bgY;
+      positions[idx * 3 + 2] = _bgZ;
       uvs[idx * 2] = u;
-      uvs[idx * 2 + 1] = 1 - v;
-      alphas[idx] = s.alpha;
+      uvs[idx * 2 + 1] = uvV;
+      alphas[idx] = _bgAlpha;
     }
   }
 
   const indices = new Uint16Array(segU * segV * 6);
   let ptr = 0;
   for (let iv = 0; iv < segV; iv++) {
+    const rowBase = iv * cols;
     for (let iu = 0; iu < segU; iu++) {
-      const a = iv * cols + iu;
+      const a = rowBase + iu;
       const b = a + 1;
       const c = a + cols;
       const d = c + 1;
@@ -804,45 +1159,80 @@ function buildBackgroundMountainsTexture() {
   const w = 512;
   const h = 256;
   const data = new Uint8Array(w * h * 4);
+  const invW = 1 / (w - 1);
+  const invH = 1 / (h - 1);
   for (let py = 0; py < h; py++) {
-    const v = py / (h - 1);
+    const v = py * invH;
+    const row = py * w;
     for (let px = 0; px < w; px++) {
-      const u = px / (w - 1);
-      const s = evalBackgroundMountainHeight(u, v);
-      const alt = smoothstep(-220, 395, s.y);
+      const u = px * invW;
+      evalBackgroundMountainHeightInto(u, v);
+      const alt = smoothstep(-220, 395, _bgY);
       const strata = ridged2(u * 18, v * 9, 3, 1907);
       const moon = saturate(alt * 0.72 + strata * 0.45);
-      const r = mix(8, 128, moon * 0.85);
-      const g = mix(15, 162, moon * 0.88);
-      const b = mix(34, 218, moon * 0.92);
-      const o = (py * w + px) * 4;
-      data[o] = clamp(Math.round(r), 0, 255);
-      data[o + 1] = clamp(Math.round(g), 0, 255);
-      data[o + 2] = clamp(Math.round(b), 0, 255);
+      const r = 8 + 120 * (moon * 0.85);
+      const g = 15 + 147 * (moon * 0.88);
+      const b = 34 + 184 * (moon * 0.92);
+      const o = (row + px) << 2;
+      data[o] = clamp((r + 0.5) | 0, 0, 255);
+      data[o + 1] = clamp((g + 0.5) | 0, 0, 255);
+      data[o + 2] = clamp((b + 0.5) | 0, 0, 255);
       data[o + 3] = 255;
     }
   }
   return createRGBA2DTexture(data, w, h, { srgb: true, mipmaps: true, flipY: true });
 }
 
-function evalMassifCone(x, z, cx, cz, rx, rz, boost, power, arêteFactor) {
-  const dx = (x - cx) / rx;
-  const dz = (z - cz) / rz;
-  const d = Math.sqrt(dx * dx + dz * dz);
-  if (d >= 1.12) return 0;
-  const cone = Math.max(0, 1 - d * 0.89);
-  return Math.pow(cone, power) * boost * arêteFactor;
+function evalMassifCone(x, z, cx, cz, invRx, invRz, boost, power, arêteFactor) {
+  const dx = (x - cx) * invRx;
+  const dz = (z - cz) * invRz;
+  const d2 = dx * dx + dz * dz;
+  if (d2 >= 1.2544) return 0; // 1.12^2
+  const cone = 1 - Math.sqrt(d2) * 0.89;
+  return cone > 0 ? Math.pow(cone, power) * boost * arêteFactor : 0;
 }
 
-function evalValleyRidgeHeight(x, z) {
-  const rv = sampleRavineByZ(z);
-  const dxGorge = Math.abs(x - rv.x);
+let _vrY = 0;
+let _vrCrest = 0;
+let _vrWall = 0;
+let _vrShadow = 0;
+let _vrTrail = 0;
+
+function evalValleyRidgeHeightInto(x, z, rvX, rvU) {
+  const dxGorge = Math.abs(x - rvX);
 
   // Wide front Hero vista basin (z > -430) combined with the 3.2 km S-curve canyon (+/-112m clear corridor)
   const centralVistaOpen = 1 - smoothstep(-620, -410, z);
   const dxHeroVista = Math.abs(x - 25) + centralVistaOpen * 330;
-  const dxFromGorgeCenter = Math.min(dxGorge, dxHeroVista);
+  const dxFromGorgeCenter = dxGorge < dxHeroVista ? dxGorge : dxHeroVista;
   const gorgeWall = Math.pow(smoothstep(112, 290, dxFromGorgeCenter), 1.28);
+
+  // Early-out when strictly buried under HeroMountain pocket or extreme border skirt
+  const heroPocket =
+    (1 - smoothstep(140, 250, x)) *
+    smoothstep(-940, -800, z) *
+    (1 - smoothstep(-510, -390, z));
+  const edgeSkirtX = smoothstep(1080, 880, Math.abs(x));
+  const edgeSkirtZ = smoothstep(-2920, -2680, z);
+  const edgeSkirt = edgeSkirtX * edgeSkirtZ;
+
+  if (edgeSkirt <= 0) {
+    _vrY = -275;
+    _vrCrest = 0.45;
+    _vrWall = gorgeWall;
+    _vrShadow = 0;
+    _vrTrail = rvU;
+    return;
+  }
+
+  if (heroPocket >= 1) {
+    _vrY = clamp(mix(-275, -262, edgeSkirt), -275, 455);
+    _vrCrest = 0.45;
+    _vrWall = gorgeWall;
+    _vrShadow = 0;
+    _vrTrail = rvU;
+    return;
+  }
 
   const rockDetail = fbm2(x * 0.013, z * 0.013, 3, 2203);
   let floorY = mix(-78, -122, smoothstep(-2800, 180, z));
@@ -867,240 +1257,393 @@ function evalValleyRidgeHeight(x, z) {
 
     // 5 colossal alpine massifs flanking the 3 S-curve valleys (strictly gated by gorgeWall)
     const arête = 0.72 + 0.28 * ridgeCrest;
-    // 1. East Sentinel (+700, -700, r~340, boost +230m -> peak ~+355m): right wall of Pass 1 opposite HeroMountain
-    const m1 = evalMassifCone(x, z, 700, -700, 330, 350, 266, 1.50, arête);
-    // 2. Citadel Peak / Massif III (+295, -1480, r~370, boost +285m -> peak ~+410m): right of Valley 2 behind HeroMountain
-    const m2 = evalMassifCone(x, z, 295, -1480, 375, 365, 308, 1.46, arête);
-    // 3. Western Glacial Wall / Massif IV (-680, -1400, r~390, boost +255m -> peak ~+385m): left wall of Valley 2
-    const m3 = evalMassifCone(x, z, -680, -1400, 380, 410, 254, 1.48, arête);
-    // 4. Far Sanctuary Spire / Massif V (-385, -2120, r~360, boost +300m -> peak ~+430m): spire between Valley 2 & Valley 3
-    const m4 = evalMassifCone(x, z, -385, -2120, 355, 365, 301, 1.42, arête);
-    // 5. Abyssal Twin Peaks / Massif VI (+565, -2340, r~400, boost +310m -> peak ~+445m): twin peaks right of Valley 3
-    const m5a = evalMassifCone(x, z, 520, -2265, 355, 345, 309, 1.44, arête);
-    const m5b = evalMassifCone(x, z, 635, -2435, 345, 360, 298, 1.46, arête);
-    ridgeY += Math.max(m1, m2, m3, m4, m5a, m5b);
+    const m1 = evalMassifCone(x, z, 700, -700, 1 / 330, 1 / 350, 266, 1.50, arête);
+    const m2 = evalMassifCone(x, z, 295, -1480, 1 / 375, 1 / 365, 308, 1.46, arête);
+    const m3 = evalMassifCone(x, z, -680, -1400, 1 / 380, 1 / 410, 254, 1.48, arête);
+    const m4 = evalMassifCone(x, z, -385, -2120, 1 / 355, 1 / 365, 301, 1.42, arête);
+    const m5a = evalMassifCone(x, z, 520, -2265, 1 / 355, 1 / 345, 309, 1.44, arête);
+    const m5b = evalMassifCone(x, z, 635, -2435, 1 / 345, 1 / 360, 298, 1.46, arête);
+    let mMax = m1;
+    if (m2 > mMax) mMax = m2;
+    if (m3 > mMax) mMax = m3;
+    if (m4 > mMax) mMax = m4;
+    if (m5a > mMax) mMax = m5a;
+    if (m5b > mMax) mMax = m5b;
+    ridgeY += mMax;
 
-    y = mix(floorY, Math.max(floorY + 14, ridgeY), gorgeWall);
+    y = mix(floorY, ridgeY > floorY + 14 ? ridgeY : floorY + 14, gorgeWall);
   }
 
-  // Lower SC_01_MOUNTAIN_RIDGE ONLY under HeroMountain's central/western footprint so HeroMountain shines cleanly at Z=-680
-  // while Valleys 2 & 3 and Massifs III..VI rise directly behind Z=-940..-2920
-  const heroPocket =
-    (1 - smoothstep(140, 250, x)) *
-    smoothstep(-940, -800, z) *
-    (1 - smoothstep(-510, -390, z));
+  // Lower SC_01_MOUNTAIN_RIDGE ONLY under HeroMountain's central/western footprint
   y = mix(y, -262, heroPocket);
-
-  // Smooth perimeter skirt only at extreme mesh borders (|x| -> 1080 and z -> -2920)
-  const edgeSkirtX = smoothstep(1080, 880, Math.abs(x));
-  const edgeSkirtZ = smoothstep(-2920, -2680, z);
-  const edgeSkirt = edgeSkirtX * edgeSkirtZ;
+  // Smooth perimeter skirt only at extreme mesh borders
   y = mix(-275, y, edgeSkirt);
 
-  y = clamp(y, -275, 455);
-  const shadowmask = (1 - smoothstep(46, 175, dxGorge)) * (1 - heroPocket) * edgeSkirtZ;
-  return { y, ridgeCrest, gorgeWall, shadowmask, trailRatio: rv.u };
+  _vrY = clamp(y, -275, 455);
+  _vrCrest = ridgeCrest;
+  _vrWall = gorgeWall;
+  _vrShadow = (1 - smoothstep(46, 175, dxGorge)) * (1 - heroPocket) * edgeSkirtZ;
+  _vrTrail = rvU;
+}
+
+function evalValleyRidgeHeight(x, z) {
+  sampleRavineInto(z);
+  evalValleyRidgeHeightInto(x, z, _rvX, _rvU);
+  return {
+    y: _vrY,
+    ridgeCrest: _vrCrest,
+    gorgeWall: _vrWall,
+    shadowmask: _vrShadow,
+    trailRatio: _vrTrail
+  };
 }
 
 function evalScene1CompositeY(x, z) {
-  const ridgeY = evalValleyRidgeHeight(x, z).y;
+  sampleRavineInto(z);
+  const rvX = _rvX;
+  const rvU = _rvU;
+  evalValleyRidgeHeightInto(x, z, rvX, rvU);
+  const ridgeY = _vrY;
   if (z >= -1180 && z <= -90 && x >= -780 && x <= 820) {
-    return Math.max(ridgeY, evalHeroMountainHeight(x, z).y);
+    evalHeroMountainHeightInto(x, z, rvX, rvU);
+    return _hmY > ridgeY ? _hmY : ridgeY;
   }
   return ridgeY;
 }
 
 function buildMountainRidgeGeometry() {
-  const builder = new MeshBuilder(true);
   const segX = 184;
   const segZ = 248;
   const cols = segX + 1;
   const rows = segZ + 1;
+  const vertCount = cols * rows;
   const minX = -1080;
   const maxX = 1080;
   const minZ = -2920;
   const maxZ = 240;
 
-  const gridPos = new Float32Array(cols * rows * 3);
-  const gridMeta = new Array(cols * rows);
+  const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+  const shadowmasks = new Float32Array(vertCount);
+  const trailRatios = new Float32Array(vertCount);
 
   for (let iz = 0; iz < rows; iz++) {
     const vz = iz / segZ;
     const z = mix(minZ, maxZ, vz);
+    sampleRavineInto(z);
+    const rvX = _rvX;
+    const rvU = _rvU;
+    const rowBase = iz * cols;
+    const uvV = mix(0.98, 0.02, vz);
     for (let ix = 0; ix < cols; ix++) {
       const ux = ix / segX;
       const x = mix(minX, maxX, ux);
-      const h = evalValleyRidgeHeight(x, z);
-      const idx = iz * cols + ix;
-      gridPos[idx * 3] = x;
-      gridPos[idx * 3 + 1] = h.y;
-      gridPos[idx * 3 + 2] = z;
-      gridMeta[idx] = { ux, vz, shadowmask: h.shadowmask, trailRatio: h.trailRatio };
+      evalValleyRidgeHeightInto(x, z, rvX, rvU);
+      const idx = rowBase + ix;
+      positions[idx * 3] = x;
+      positions[idx * 3 + 1] = _vrY;
+      positions[idx * 3 + 2] = z;
+      uvs[idx * 2] = ux;
+      uvs[idx * 2 + 1] = uvV;
+      shadowmasks[idx] = _vrShadow;
+      trailRatios[idx] = _vrTrail;
     }
   }
 
   for (let iz = 0; iz < rows; iz++) {
-    const iz0 = Math.max(0, iz - 1);
-    const iz1 = Math.min(segZ, iz + 1);
+    const iz0 = iz > 0 ? iz - 1 : 0;
+    const iz1 = iz < segZ ? iz + 1 : segZ;
+    const rowBase = iz * cols;
+    const row0 = iz0 * cols;
+    const row1 = iz1 * cols;
     for (let ix = 0; ix < cols; ix++) {
-      const ix0 = Math.max(0, ix - 1);
-      const ix1 = Math.min(segX, ix + 1);
-      const idx = iz * cols + ix;
-      const xL = gridPos[(iz * cols + ix0) * 3];
-      const yL = gridPos[(iz * cols + ix0) * 3 + 1];
-      const xR = gridPos[(iz * cols + ix1) * 3];
-      const yR = gridPos[(iz * cols + ix1) * 3 + 1];
-      const zU = gridPos[(iz0 * cols + ix) * 3 + 2];
-      const yU = gridPos[(iz0 * cols + ix) * 3 + 1];
-      const zD = gridPos[(iz1 * cols + ix) * 3 + 2];
-      const yD = gridPos[(iz1 * cols + ix) * 3 + 1];
+      const ix0 = ix > 0 ? ix - 1 : 0;
+      const ix1 = ix < segX ? ix + 1 : segX;
+      const idx = rowBase + ix;
+
+      const xL = positions[(rowBase + ix0) * 3];
+      const yL = positions[(rowBase + ix0) * 3 + 1];
+      const xR = positions[(rowBase + ix1) * 3];
+      const yR = positions[(rowBase + ix1) * 3 + 1];
+      const zU = positions[(row0 + ix) * 3 + 2];
+      const yU = positions[(row0 + ix) * 3 + 1];
+      const zD = positions[(row1 + ix) * 3 + 2];
+      const yD = positions[(row1 + ix) * 3 + 1];
 
       const nx = -(yR - yL) / (xR - xL || 1);
-      const ny = 1;
       const nz = -(yD - yU) / (zD - zU || 1);
-      const inv = 1 / Math.hypot(nx, ny, nz);
-      const meta = gridMeta[idx];
-
-      builder.addVertex(
-        gridPos[idx * 3],
-        gridPos[idx * 3 + 1],
-        gridPos[idx * 3 + 2],
-        nx * inv,
-        ny * inv,
-        nz * inv,
-        meta.ux,
-        mix(0.98, 0.02, meta.vz),
-        meta.shadowmask,
-        meta.trailRatio
-      );
+      const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+      normals[idx * 3] = nx * inv;
+      normals[idx * 3 + 1] = inv;
+      normals[idx * 3 + 2] = nz * inv;
     }
   }
 
+  const indices = new Uint32Array(segX * segZ * 6);
+  let ptr = 0;
   for (let iz = 0; iz < segZ; iz++) {
+    const rowBase = iz * cols;
     for (let ix = 0; ix < segX; ix++) {
-      const a = iz * cols + ix;
+      const a = rowBase + ix;
       const b = a + 1;
       const c = a + cols;
       const d = c + 1;
-      builder.addTri(a, c, b);
-      builder.addTri(b, c, d);
+      indices[ptr++] = a;
+      indices[ptr++] = c;
+      indices[ptr++] = b;
+      indices[ptr++] = b;
+      indices[ptr++] = c;
+      indices[ptr++] = d;
     }
   }
 
-  const geom = builder.toBufferGeometry();
+  const geom = new BufferGeometry();
+  geom.setAttribute('position', new BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new BufferAttribute(uvs, 2));
+  geom.setAttribute('shadowmask', new BufferAttribute(shadowmasks, 1));
+  geom.setAttribute('trailRatio', new BufferAttribute(trailRatios, 1));
+  geom.setIndex(new BufferAttribute(indices, 1));
   geom.computeBoundingSphere();
   return geom;
 }
 
-function buildMountainRidgeTexture() {
+function createMountainRidgeTextureStepper() {
   const w = 1024;
   const h = 2048;
+  const coarseW = 513; // Half-res base heightfield + full-res 1024x2048 strata detail
+  const coarseH = 1025;
   const total = w * h;
   const data = new Uint8Array(total * 4);
   const minX = -1080;
   const maxX = 1080;
   const minZ = -2920;
   const maxZ = 240;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
   const lx = 0.55;
   const ly = 0.68;
   const lz = 0.48;
-  const stepX = (maxX - minX) / (w - 1);
-  const stepZ = (maxZ - minZ) / (0.96 * (h - 1));
+  const stepX = spanX / (w - 1);
+  const stepZ = spanZ / (0.96 * (h - 1));
 
-  // Single-pass heightfield precomputation (3x faster than per-texel 3-tap noise re-evaluation)
+  const coarseY = new Float32Array(coarseW * coarseH);
+  const coarseCrest = new Float32Array(coarseW * coarseH);
+  const coarseWall = new Float32Array(coarseW * coarseH);
+
   const heights = new Float32Array(total);
   const crests = new Float32Array(total);
   const walls = new Float32Array(total);
   const stratas = new Float32Array(total);
 
-  for (let py = 0; py < h; py++) {
-    const shaderV = 1 - py / (h - 1);
-    const vz = saturate((0.98 - shaderV) / 0.96);
-    const z = mix(minZ, maxZ, vz);
-    const rowOff = py * w;
-    for (let px = 0; px < w; px++) {
-      const u = px / (w - 1);
-      const x = mix(minX, maxX, u);
-      const s = evalValleyRidgeHeight(x, z);
-      const strata = ridged2(x * 0.028, z * 0.028 + s.y * 0.016, 3, 3313);
-      const idx = rowOff + px;
-      heights[idx] = s.y + (strata - 0.45) * 3.8;
-      crests[idx] = s.ridgeCrest * 0.65 + strata * 0.35;
-      walls[idx] = s.gorgeWall;
-      stratas[idx] = strata;
+  let phase = 0; // 0: coarse 513x1025, 1: full-res 1024x2048 strata, 2: normals + shading
+  let cursor = 0;
+  let result = null;
+
+  return {
+    step(deadline) {
+      if (result) return true;
+
+      if (phase === 0) {
+        const invCW = 1 / (coarseW - 1);
+        const invCH = 1 / (coarseH - 1);
+        while (cursor < coarseH) {
+          const gyEnd = Math.min(coarseH, cursor + 16);
+          for (let gy = cursor; gy < gyEnd; gy++) {
+            const shaderV = 1 - gy * invCH;
+            const vz = saturate((0.98 - shaderV) / 0.96);
+            const z = minZ + spanZ * vz;
+            sampleRavineInto(z);
+            const rvX = _rvX;
+            const rvU = _rvU;
+            const rowOff = gy * coarseW;
+            for (let gx = 0; gx < coarseW; gx++) {
+              const x = minX + spanX * (gx * invCW);
+              evalValleyRidgeHeightInto(x, z, rvX, rvU);
+              const ci = rowOff + gx;
+              coarseY[ci] = _vrY;
+              coarseCrest[ci] = _vrCrest;
+              coarseWall[ci] = _vrWall;
+            }
+          }
+          cursor = gyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        phase = 1;
+        cursor = 0;
+      }
+
+      if (phase === 1) {
+        const invW = 1 / (w - 1);
+        const invH = 1 / (h - 1);
+        const scaleX = (coarseW - 1) * invW;
+        const scaleY = (coarseH - 1) * invH;
+        while (cursor < h) {
+          const pyEnd = Math.min(h, cursor + 32);
+          for (let py = cursor; py < pyEnd; py++) {
+            const shaderV = 1 - py * invH;
+            const vz = saturate((0.98 - shaderV) / 0.96);
+            const z = minZ + spanZ * vz;
+            const zStrataBase = z * 0.028;
+
+            const fy = py * scaleY;
+            const gy0 = fy | 0;
+            const gy1 = gy0 + 1 < coarseH ? gy0 + 1 : gy0;
+            const ty = fy - gy0;
+            const row0 = gy0 * coarseW;
+            const row1 = gy1 * coarseW;
+            const outRow = py * w;
+
+            for (let px = 0; px < w; px++) {
+              const fx = px * scaleX;
+              const gx0 = fx | 0;
+              const gx1 = gx0 + 1 < coarseW ? gx0 + 1 : gx0;
+              const tx = fx - gx0;
+
+              const i00 = row0 + gx0;
+              const i10 = row0 + gx1;
+              const i01 = row1 + gx0;
+              const i11 = row1 + gx1;
+
+              const y0 = coarseY[i00] + (coarseY[i10] - coarseY[i00]) * tx;
+              const y1 = coarseY[i01] + (coarseY[i11] - coarseY[i01]) * tx;
+              const sy = y0 + (y1 - y0) * ty;
+
+              const c0 = coarseCrest[i00] + (coarseCrest[i10] - coarseCrest[i00]) * tx;
+              const c1 = coarseCrest[i01] + (coarseCrest[i11] - coarseCrest[i01]) * tx;
+              const sCrest = c0 + (c1 - c0) * ty;
+
+              const w0 = coarseWall[i00] + (coarseWall[i10] - coarseWall[i00]) * tx;
+              const w1 = coarseWall[i01] + (coarseWall[i11] - coarseWall[i01]) * tx;
+              const sWall = w0 + (w1 - w0) * ty;
+
+              const x = minX + spanX * (px * invW);
+              const strata = ridged2(x * 0.028, zStrataBase + sy * 0.016, 3, 3313);
+              const idx = outRow + px;
+              heights[idx] = sy + (strata - 0.45) * 3.8;
+              crests[idx] = sCrest * 0.65 + strata * 0.35;
+              walls[idx] = sWall;
+              stratas[idx] = strata;
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        phase = 2;
+        cursor = 0;
+      }
+
+      if (phase === 2) {
+        const invStepX1 = 1 / stepX;
+        const invStepX2 = 1 / (2 * stepX);
+        while (cursor < h) {
+          const pyEnd = Math.min(h, cursor + 64);
+          for (let py = cursor; py < pyEnd; py++) {
+            const py0 = py > 0 ? py - 1 : 0;
+            const py1 = py + 1 < h ? py + 1 : h - 1;
+            const rowOff = py * w;
+            const rowUp = py0 * w;
+            const rowDn = py1 * w;
+            const invZSpan = 1 / ((py1 - py0) * stepZ || stepZ);
+
+            for (let px = 0; px < w; px++) {
+              const px0 = px > 0 ? px - 1 : 0;
+              const px1 = px + 1 < w ? px + 1 : w - 1;
+              const idx = rowOff + px;
+              const y = heights[idx];
+              const wall = walls[idx];
+              const strata = stratas[idx];
+
+              const dx = (heights[rowOff + px1] - heights[rowOff + px0]) * (px1 - px0 === 2 ? invStepX2 : invStepX1);
+              const dz = (heights[rowDn + px] - heights[rowUp + px]) * invZSpan;
+              const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+              const nx = -dx * inv;
+              const ny = inv;
+              const nz = -dz * inv;
+
+              const ndl = saturate(nx * lx + ny * ly + nz * lz);
+              const ndlBack = saturate(-nx * 0.32 + ny * 0.72 - nz * 0.61) * 0.50;
+              const ndlWest = saturate(-nx * 0.66 + ny * 0.50 + nz * 0.56) * 0.46;
+              const effNdl = ndl > ndlBack ? (ndl > ndlWest ? ndl : ndlWest) : (ndlBack > ndlWest ? ndlBack : ndlWest);
+              const rimWest = saturate(-nx * 0.58 + ny * 0.34);
+              const slope = 1 - ny;
+              const alt = smoothstep(-210, 410, y);
+              const crest = saturate((crests[idx] - 0.38) * 2.1);
+
+              // Midnight-blue basalt base -> lunar slate -> silver-blue frost arêtes on high peaks (y > 105)
+              const wallT = (alt * 0.6 + rimWest * 0.4) * wall;
+              let r = 6 + 18 * wallT;
+              let g = 11 + 31 * wallT;
+              let b = 22 + 56 * ((alt * 0.65 + rimWest * 0.35) * wall);
+
+              if (wall > 0.001) {
+                const effIdx = (effNdl * 256 + 0.5) | 0;
+                const moonRock = saturate(POW_12_LUT[effIdx] * (0.58 + 0.56 * crest) * wall);
+                r += (124 - r) * moonRock;
+                g += (160 - g) * moonRock;
+                b += (214 - b) * moonRock;
+
+                if (y > 105) {
+                  const snowMask =
+                    wall *
+                    saturate(
+                      smoothstep(105, 275, y) * smoothstep(0.60, 0.16, slope) +
+                      crest * smoothstep(125, 330, y) * 0.58
+                    );
+                  if (snowMask > 0.001) {
+                    const snowLight = saturate(snowMask * (0.36 + 0.72 * POW_09_LUT[effIdx]));
+                    r += (206 - r) * snowLight;
+                    g += (229 - g) * snowLight;
+                    b += (255 - b) * snowLight;
+                  }
+                }
+              }
+
+              // Dark mineral basalt canyon floor in the valleys (RGB < 36)
+              const gorgeFloor = 1 - wall;
+              if (gorgeFloor > 0.001) {
+                const lunarFacet = effNdl * strata * 20;
+                const gfMix = gorgeFloor * 0.72;
+                r += (5 + strata * 3.0 + lunarFacet * 0.32 - r) * gfMix;
+                g += (9 + strata * 4.8 + lunarFacet * 0.44 - g) * gfMix;
+                b += (16 + strata * 7.0 + lunarFacet * 0.46 - b) * gfMix;
+              }
+
+              const o = idx << 2;
+              const cr = (r + 0.5) | 0;
+              const cg = (g + 0.5) | 0;
+              const cb = (b + 0.5) | 0;
+              data[o] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+              data[o + 1] = cg < 0 ? 0 : cg > 255 ? 255 : cg;
+              data[o + 2] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+              data[o + 3] = 255;
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+        result = createRGBA2DTexture(data, w, h, { srgb: true, mipmaps: true, flipY: true });
+        return true;
+      }
+
+      return true;
+    },
+    getResult() {
+      return result;
     }
-  }
+  };
+}
 
-  for (let py = 0; py < h; py++) {
-    const py0 = Math.max(0, py - 1);
-    const py1 = Math.min(h - 1, py + 1);
-    const rowOff = py * w;
-    const zSpan = (py1 - py0) * stepZ || stepZ;
-    for (let px = 0; px < w; px++) {
-      const px0 = Math.max(0, px - 1);
-      const px1 = Math.min(w - 1, px + 1);
-      const idx = rowOff + px;
-      const y = heights[idx];
-      const wall = walls[idx];
-      const strata = stratas[idx];
-
-      const dx = (heights[rowOff + px1] - heights[rowOff + px0]) / ((px1 - px0) * stepX || stepX);
-      const dz = (heights[py1 * w + px] - heights[py0 * w + px]) / zSpan;
-      const inv = 1 / Math.hypot(-dx, 1, -dz);
-      const nx = -dx * inv;
-      const ny = inv;
-      const nz = -dz * inv;
-
-      const ndl = saturate(nx * lx + ny * ly + nz * lz);
-      const ndlBack = saturate(-nx * 0.32 + ny * 0.72 - nz * 0.61) * 0.50;
-      const ndlWest = saturate(-nx * 0.66 + ny * 0.50 + nz * 0.56) * 0.46;
-      const effNdl = Math.max(ndl, ndlBack, ndlWest);
-      const rimWest = saturate(-nx * 0.58 + ny * 0.34);
-      const slope = 1 - ny;
-      const alt = smoothstep(-210, 410, y);
-      const crest = saturate((crests[idx] - 0.38) * 2.1);
-
-      // Midnight-blue basalt base -> lunar slate -> silver-blue frost arêtes on high peaks (y > 105)
-      let r = mix(6, 24, (alt * 0.6 + rimWest * 0.4) * wall);
-      let g = mix(11, 42, (alt * 0.6 + rimWest * 0.4) * wall);
-      let b = mix(22, 78, (alt * 0.65 + rimWest * 0.35) * wall);
-
-      const moonRock = Math.pow(effNdl, 1.2) * (0.58 + 0.56 * crest) * wall;
-      r = mix(r, 124, saturate(moonRock));
-      g = mix(g, 160, saturate(moonRock));
-      b = mix(b, 214, saturate(moonRock));
-
-      const snowMask =
-        wall *
-        saturate(
-          smoothstep(105, 275, y) * smoothstep(0.60, 0.16, slope) +
-            crest * smoothstep(125, 330, y) * 0.58
-        );
-      const snowLight = snowMask * (0.36 + 0.72 * Math.pow(effNdl, 0.9));
-      r = mix(r, 206, saturate(snowLight));
-      g = mix(g, 229, saturate(snowLight));
-      b = mix(b, 255, saturate(snowLight));
-
-      // Dark mineral basalt canyon floor in the valleys (RGB < 36)
-      const gorgeFloor = 1 - wall;
-      const lunarFacet = effNdl * strata * 20;
-      r = mix(r, 5 + strata * 3.0 + lunarFacet * 0.32, gorgeFloor * 0.72);
-      g = mix(g, 9 + strata * 4.8 + lunarFacet * 0.44, gorgeFloor * 0.72);
-      b = mix(b, 16 + strata * 7.0 + lunarFacet * 0.46, gorgeFloor * 0.72);
-
-      const o = idx * 4;
-      data[o] = clamp(Math.round(r), 0, 255);
-      data[o + 1] = clamp(Math.round(g), 0, 255);
-      data[o + 2] = clamp(Math.round(b), 0, 255);
-      data[o + 3] = 255;
-    }
-  }
-
-  return createRGBA2DTexture(data, w, h, { srgb: true, mipmaps: true, flipY: true });
+function buildMountainRidgeTexture() {
+  const stepper = createMountainRidgeTextureStepper();
+  stepper.step(0);
+  return stepper.getResult();
 }
 
 function sampleRavineProgressByZ(z) {
-  return sampleRavineByZ(z).u;
+  sampleRavineInto(z);
+  return _rvU;
 }
 
 function buildCracksGeometry() {
@@ -1150,7 +1693,7 @@ function buildCracksGeometry() {
       const halfW = maxHalfWidth * Math.pow(tipTaper, 0.62) * jag;
       const jitter = (rand() - 0.5) * halfW * 0.28;
 
-      const rv = sampleRavineByZ(p.z);
+      const rvU = sampleRavineProgressByZ(p.z);
 
       for (let c = 0; c < cols; c++) {
         const sOff = profileOffsets[c];
@@ -1181,7 +1724,7 @@ function buildCracksGeometry() {
           ny = 0.82;
           nz = -sOff * lz * 0.52;
         }
-        const invN = 1 / Math.hypot(nx, ny, nz);
+        const invN = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
 
         positions.push(openX, openY, openZ);
         ops.push(closedX, closedY, closedZ);
@@ -1192,7 +1735,7 @@ function buildCracksGeometry() {
         curveus.push(cu);
         cds.push(profileCds[c]);
         shadowmasks.push(1.0);
-        trailRatios.push(rv.u);
+        trailRatios.push(rvU);
         vCount++;
       }
     }
@@ -1515,32 +2058,39 @@ function buildBirdAssets() {
     pushTriChecked(b, d, c);
   }
 
-  // Continuous wing-span skinning evaluator so individual 3D flight feathers flex organically across wing joints
+  // Continuous wing-span skinning evaluator (reusable scratch object to avoid heap churn)
+  const _wingSkinOut = { b0: 0, b1: 0, w0: 1 };
   function evalWingSkin(px, sideSign) {
     const firstBone = sideSign < 0 ? 5 : 13;
-    const xAbs = Math.abs(px);
+    const xAbs = px < 0 ? -px : px;
     if (xAbs <= 0.56) {
-      const t = saturate((xAbs - 0.24) / 0.32);
-      return { b0: 1, b1: firstBone, w0: 1 - t * 0.65 };
+      const t = saturate((xAbs - 0.24) * 3.125);
+      _wingSkinOut.b0 = 1;
+      _wingSkinOut.b1 = firstBone;
+      _wingSkinOut.w0 = 1 - t * 0.65;
+      return _wingSkinOut;
     }
     const s = clamp((xAbs - 0.54) / 6.65, 0, 1);
     const boneFloat = clamp(s * 7.25, 0, 7);
-    const idx0 = Math.min(7, Math.floor(boneFloat));
-    const idx1 = Math.min(7, idx0 + 1);
-    const frac = boneFloat - idx0;
-    return {
-      b0: firstBone + idx0,
-      b1: firstBone + idx1,
-      w0: 1 - frac
-    };
+    const idx0 = boneFloat >= 7 ? 7 : boneFloat | 0;
+    const idx1 = idx0 < 7 ? idx0 + 1 : 7;
+    _wingSkinOut.b0 = firstBone + idx0;
+    _wingSkinOut.b1 = firstBone + idx1;
+    _wingSkinOut.w0 = 1 - (boneFloat - idx0);
+    return _wingSkinOut;
   }
 
-  // Reusable 3D Sculpted Feather Blade (asymmetric leading/trailing vanes + raised 3D central rachis shaft + sharp tip)
+  // Reusable 3D Sculpted Feather Blade (preallocated cross-section scratch arrays)
   const _fFwd = new Vector3();
   const _fUp = new Vector3();
   const _fLat = new Vector3();
-  const _fP = new Vector3();
   const _fN = new Vector3();
+  const _latCoords = new Float64Array(6);
+  const _upCoords = new Float64Array(6);
+  const _nLatW = new Float64Array([-0.92, -0.05, 0.20, 0.92, 0.16, -0.05]);
+  const _nUpW = new Float64Array([0.28, 0.98, 0.95, 0.18, -0.96, -0.98]);
+  const _metaEdges = new Float64Array([0.72, 1.0, 0.06, 0.76, 0.06, 0.90]);
+  const _aoMods = new Float64Array([0.92, 1.0, 0.95, 0.88, 0.68, 0.76]);
 
   function addSculptedFeather(opts) {
     const {
@@ -1584,10 +2134,11 @@ function buildBirdAssets() {
 
     const baseStart = vPtr;
     const ringVerts = 6; // closed 3D airfoil + raised dorsal/ventral rachis
+    const isWingUv = uvRegion === 'wing';
 
     // Root quill cap vertex (t = 0)
     const skRoot = skinFn(root.x, root.y, root.z, 0);
-    const uBase = uvRegion === 'wing' ? 0.56 : 0.14;
+    const uBase = isWingUv ? 0.56 : 0.14;
     const rootIdx = pushVert(
       root.x,
       root.y,
@@ -1610,10 +2161,8 @@ function buildBirdAssets() {
     const innerRings = rings - 1;
     for (let ir = 1; ir <= innerRings; ir++) {
       const t = ir / rings; // (0..1)
-      // Broad ornithological vane profile: full imbricated width across basal/mid span (t = 0.10..0.72),
-      // tapering only in the distal 28%, with realistic outer-primary emargination notch at t > 0.56!
       const rootGrow = smoothstep(0.0, 0.12, t);
-      const distalT = Math.max(0, (t - 0.58) / 0.42);
+      const distalT = t > 0.58 ? (t - 0.58) / 0.42 : 0;
       const tipNarrow = Math.pow(clamp(1.0 - Math.pow(distalT, 1.85), 0.04, 1.0), 0.52);
       const slotNotch = emarginate > 0 ? 1.0 - emarginate * smoothstep(0.52, 0.68, t) : 1.0;
       const widthEnv = (0.34 + 0.66 * rootGrow) * tipNarrow * slotNotch;
@@ -1628,34 +2177,42 @@ function buildBirdAssets() {
       const cy = root.y + _fFwd.y * (length * t) + _fUp.y * bendUp + _fLat.y * bendLat;
       const cz = root.z + _fFwd.z * (length * t) + _fUp.z * bendUp + _fLat.z * bendLat;
 
-      // 6 perimeter points around feather cross-section:
-      // 0: leading razor edge (-curLead, metaEdge = 0.72 for shingle contour)
-      // 1: dorsal raised rachis shaft (0, +curThick, metaEdge = 1.0 for glowing shaft)
-      // 2: dorsal trailing vane arch (+0.56*curTrail, +curThick*0.46, metaEdge = 0.06 sapphire interior)
-      // 3: trailing razor edge (+curTrail, -curThick*0.16, metaEdge = 0.76 for shingle contour)
-      // 4: ventral trailing vane concavity (+0.52*curTrail, -curThick*0.24, metaEdge = 0.06)
-      // 5: ventral rachis keel (0, -curThick*0.58, metaEdge = 0.90)
-      const latCoords = [-curLead, 0.0, curTrail * 0.56, curTrail, curTrail * 0.52, 0.0];
-      const upCoords = [0.0, curThick, curThick * 0.46, -curThick * 0.16, -curThick * 0.24, -curThick * 0.58];
-      const nLatW = [-0.92, -0.05, 0.20, 0.92, 0.16, -0.05];
-      const nUpW = [0.28, 0.98, 0.95, 0.18, -0.96, -0.98];
-      const metaEdges = [0.72, 1.0, 0.06, 0.76, 0.06, 0.90];
-      const aoMods = [0.92, 1.0, 0.95, 0.88, 0.68, 0.76];
+      _latCoords[0] = -curLead;
+      _latCoords[1] = 0.0;
+      _latCoords[2] = curTrail * 0.56;
+      _latCoords[3] = curTrail;
+      _latCoords[4] = curTrail * 0.52;
+      _latCoords[5] = 0.0;
+
+      _upCoords[0] = 0.0;
+      _upCoords[1] = curThick;
+      _upCoords[2] = curThick * 0.46;
+      _upCoords[3] = -curThick * 0.16;
+      _upCoords[4] = -curThick * 0.24;
+      _upCoords[5] = -curThick * 0.58;
+
+      const aoT = aoBase * (0.72 + 0.28 * t);
+      const wingU = mix(0.54, 0.96, t);
+      const bodyV = mix(0.12, 0.94, t);
 
       for (let k = 0; k < ringVerts; k++) {
-        const vx = cx + _fLat.x * latCoords[k] + _fUp.x * upCoords[k];
-        const vy = cy + _fLat.y * latCoords[k] + _fUp.y * upCoords[k];
-        const vz = cz + _fLat.z * latCoords[k] + _fUp.z * upCoords[k];
+        const lc = _latCoords[k];
+        const uc = _upCoords[k];
+        const vx = cx + _fLat.x * lc + _fUp.x * uc;
+        const vy = cy + _fLat.y * lc + _fUp.y * uc;
+        const vz = cz + _fLat.z * lc + _fUp.z * uc;
 
+        const nlw = _nLatW[k];
+        const nuw = _nUpW[k];
         _fN.set(
-          _fLat.x * nLatW[k] + _fUp.x * nUpW[k],
-          _fLat.y * nLatW[k] + _fUp.y * nUpW[k],
-          _fLat.z * nLatW[k] + _fUp.z * nUpW[k]
+          _fLat.x * nlw + _fUp.x * nuw,
+          _fLat.y * nlw + _fUp.y * nuw,
+          _fLat.z * nlw + _fUp.z * nuw
         );
         const sk = skinFn(vx, vy, vz, t);
-        const uCoord = uvRegion === 'wing' ? mix(0.54, 0.96, t) : mix(0.06, 0.44, k / ringVerts);
-        const vCoord = uvRegion === 'wing' ? mix(0.10, 0.92, k / ringVerts) : mix(0.12, 0.94, t);
-        const vertAo = clamp(aoBase * aoMods[k] * (0.72 + 0.28 * t), 0.15, 1.0);
+        const uCoord = isWingUv ? wingU : mix(0.06, 0.44, k / ringVerts);
+        const vCoord = isWingUv ? mix(0.10, 0.92, k / ringVerts) : bodyV;
+        const vertAo = clamp(aoT * _aoMods[k], 0.15, 1.0);
 
         pushVert(
           vx,
@@ -1672,7 +2229,7 @@ function buildBirdAssets() {
           vertAo,
           metaType,
           t,
-          metaEdges[k]
+          _metaEdges[k]
         );
       }
     }
@@ -2925,687 +3482,1138 @@ function evalScene2RiverZ(x) {
 
 function evalScene2RiverDeriv(x) {
   const eps = 1.0;
-  return (evalScene2RiverZ(x + eps) - evalScene2RiverZ(x - eps)) / (2 * eps);
+  return (evalScene2RiverZ(x + eps) - evalScene2RiverZ(x - eps)) * 0.5;
 }
 
-function evalScene2Height(x, z) {
-  const rz = evalScene2RiverZ(x);
+let _s2Y = 0;
+let _s2Channel = 0;
+let _s2Terrace = 0;
+let _s2Ridge = 0;
+let _s2Rz = 0;
+let _s2Dist = 0;
+
+function evalScene2HeightWithRowInto(x, z, rz, riverWidth) {
   const dist = Math.abs(z - rz);
-  const riverWidth = 22 + 6 * Math.sin(x * 0.011 + 1.7);
   const channel = 1 - smoothstep(riverWidth * 0.35, riverWidth * 1.45, dist);
   const canyonTerrace = smoothstep(riverWidth * 1.1, riverWidth * 3.2, dist);
-  const ridge = ridged2(x * 0.016, z * 0.016, 4, 7103);
+  const ridge = canyonTerrace > 0 ? ridged2(x * 0.016, z * 0.016, 4, 7103) : 0;
   const detail = fbm2(x * 0.042, z * 0.042, 3, 7211);
 
   let y = -4.5 + canyonTerrace * (9.5 + ridge * 9.0) + detail * 2.2;
   y = mix(y, -16.5 + detail * 1.2, channel);
+  _s2Y = clamp(y, -18, 12.5);
+  _s2Channel = channel;
+  _s2Terrace = canyonTerrace;
+  _s2Ridge = ridge;
+  _s2Rz = rz;
+  _s2Dist = dist;
+}
+
+function evalScene2HeightInto(x, z) {
+  const rz = evalScene2RiverZ(x);
+  const riverWidth = 22 + 6 * Math.sin(x * 0.011 + 1.7);
+  evalScene2HeightWithRowInto(x, z, rz, riverWidth);
+}
+
+function evalScene2Height(x, z) {
+  evalScene2HeightInto(x, z);
   return {
-    y: clamp(y, -18, 12.5),
-    channel,
-    canyonTerrace,
-    ridge,
-    rz,
-    dist
+    y: _s2Y,
+    channel: _s2Channel,
+    canyonTerrace: _s2Terrace,
+    ridge: _s2Ridge,
+    rz: _s2Rz,
+    dist: _s2Dist
   };
 }
 
-function buildScene2Assets() {
+function createScene2AssetsStepper() {
   const WIDTH = 250;
   const HEIGHT = 1500;
   const geometries = new Array(6);
   const textures = new Array(6);
 
-  // A. 6 Seamless Terrain Pieces (i = 0..5, x in [(2-i)*250 .. (3-i)*250], z in [-125 .. +125])
-  const segX = 64;
-  const segZ = 64;
-  const cols = segZ + 1;
-  const rows = segX + 1;
-  const rand = mulberry32(7307);
-
-  for (let tile = 0; tile < 6; tile++) {
-    const xMax = (3 - tile) * WIDTH;
-    const xMin = (2 - tile) * WIDTH;
-    const builder = new MeshBuilder(false);
-
-    const gridY = new Float32Array(rows * cols);
-    for (let ix = 0; ix < rows; ix++) {
-      const x = mix(xMin, xMax, ix / segX);
-      for (let iz = 0; iz < cols; iz++) {
-        const z = mix(-125, 125, iz / segZ);
-        gridY[ix * cols + iz] = evalScene2Height(x, z).y;
-      }
-    }
-
-    for (let ix = 0; ix < rows; ix++) {
-      const ix0 = Math.max(0, ix - 1);
-      const ix1 = Math.min(segX, ix + 1);
-      const x = mix(xMin, xMax, ix / segX);
-      for (let iz = 0; iz < cols; iz++) {
-        const iz0 = Math.max(0, iz - 1);
-        const iz1 = Math.min(segZ, iz + 1);
-        const z = mix(-125, 125, iz / segZ);
-        const y = gridY[ix * cols + iz];
-
-        const dx = (gridY[ix1 * cols + iz] - gridY[ix0 * cols + iz]) / ((2 * WIDTH) / segX);
-        const dz = (gridY[ix * cols + iz1] - gridY[ix * cols + iz0]) / ((2 * WIDTH) / segZ);
-        const inv = 1 / Math.hypot(-dx, 1, -dz);
-        builder.addVertex(x, y, z, -dx * inv, inv, -dz * inv, iz / segZ, ix / segX);
-      }
-    }
-
-    for (let ix = 0; ix < segX; ix++) {
-      for (let iz = 0; iz < segZ; iz++) {
-        const a = ix * cols + iz;
-        const b = a + 1;
-        const c = a + cols;
-        const d = c + 1;
-        builder.addTri(a, b, c);
-        builder.addTri(b, d, c);
-      }
-    }
-
-    const geom = builder.toBufferGeometry();
-    geom.computeBoundingSphere();
-    geometries[tile] = geom;
-  }
-
-  // B. 6 Seamless 512x512 Painterly Night Textures (flipY = false for exact frag$6 cross-tile UV alignment)
   const texSize = 512;
+  const coarseN = 257; // Half-res heightfield grid (0.98m spacing vs >=5.8m min wavelength) + full-res 512x512 detail
+  const coarseY = new Float32Array(coarseN * coarseN);
+  const coarseCh = new Float32Array(coarseN * coarseN);
+  const coarseTer = new Float32Array(coarseN * coarseN);
+  const coarseDist = new Float32Array(coarseN * coarseN);
+
   const lx = 0.52;
   const ly = 0.72;
   const lz = 0.46;
 
-  for (let tile = 0; tile < 6; tile++) {
-    const bytes = new Uint8Array(texSize * texSize * 4);
-    for (let py = 0; py < texSize; py++) {
-      const localV = (py + 0.5) / texSize;
-      const fullV = (localV + (5 - tile)) / 6;
-      const x = (fullV - 0.5) * HEIGHT;
-      for (let px = 0; px < texSize; px++) {
-        const fullU = (px + 0.5) / texSize;
-        const z = (fullU - 0.5) * WIDTH;
-
-        const eps = 1.2;
-        const hC = evalScene2Height(x, z);
-        const hX = evalScene2Height(x + eps, z);
-        const hZ = evalScene2Height(x, z + eps);
-        const dx = (hX.y - hC.y) / eps;
-        const dz = (hZ.y - hC.y) / eps;
-        const inv = 1 / Math.hypot(-dx, 1, -dz);
-        const nx = -dx * inv;
-        const ny = inv;
-        const nz = -dz * inv;
-        const ndl = saturate(nx * lx + ny * ly + nz * lz);
-
-        const strata = ridged2(x * 0.055, z * 0.055, 3, 7603);
-        const canopyNoise = ridged2(x * 0.14, z * 0.14, 3, 7717);
-        const riverCore = Math.pow(hC.channel, 1.45);
-        const riverCurrent = 0.5 + 0.5 * Math.sin((z - hC.rz) * 0.42 + fbm2(x * 0.05, z * 0.05, 3, 7823) * 4.5);
-
-        // Dark forest obsidian & moonlit canyon slate + midnight spruce canopy highlights
-        let r = mix(6, 20, hC.canyonTerrace * canopyNoise);
-        let g = mix(11, 38, hC.canyonTerrace * canopyNoise);
-        let b = mix(24, 62, hC.canyonTerrace * canopyNoise);
-
-        const moonSlate = Math.pow(ndl, 1.3) * (0.45 + 0.55 * strata) * (1 - hC.channel * 0.85);
-        r = mix(r, 98, saturate(moonSlate));
-        g = mix(g, 138, saturate(moonSlate));
-        b = mix(b, 192, saturate(moonSlate));
-
-        // Bioluminescent subterranean river veins (cyan -> emerald -> electric indigo)
-        const bioMix = 0.5 + 0.5 * Math.sin(x * 0.0055);
-        const bioR = mix(24, 92, bioMix);
-        const bioG = mix(212, 168, bioMix);
-        const bioB = mix(248, 255, bioMix);
-        const glow = saturate(riverCore * (0.48 + 0.68 * riverCurrent) + smoothstep(8, 0, Math.abs(hC.dist - 16)) * 0.22);
-
-        r = mix(r, bioR, glow);
-        g = mix(g, bioG, glow);
-        b = mix(b, bioB, glow);
-
-        // Note: frag$6 reads linear sRGB texture and applies pow(rgb, 1/2.2) at end,
-        // so sRGBEncoding converts our painterly bytes to linear automatically!
-        const o = (py * texSize + px) * 4;
-        bytes[o] = clamp(Math.round(r), 0, 255);
-        bytes[o + 1] = clamp(Math.round(g), 0, 255);
-        bytes[o + 2] = clamp(Math.round(b), 0, 255);
-        bytes[o + 3] = 255;
-      }
-    }
-
-    textures[tile] = createRGBA2DTexture(bytes, texSize, texSize, {
-      srgb: true,
-      mipmaps: false,
-      flipY: false
-    });
-  }
-
-  // C. FLOW RG Texture (256x512, flipY = false, neutral 128 outside river, downstream -X tangent inside river)
-  const flowW = 256;
-  const flowH = 512;
-  const flowBytes = new Uint8Array(flowW * flowH * 4);
-  const maskBytes = new Uint8Array(flowW * flowH * 4);
-
-  for (let py = 0; py < flowH; py++) {
-    const fullV = (py + 0.5) / flowH;
-    const x = (fullV - 0.5) * HEIGHT;
-    const dzdx = evalScene2RiverDeriv(x);
-    for (let px = 0; px < flowW; px++) {
-      const fullU = (px + 0.5) / flowW;
-      const z = (fullU - 0.5) * WIDTH;
-      const h = evalScene2Height(x, z);
-
-      // River flows from +X to -X (matching top-down camera scroll direction):
-      // fullUv.x maps to Z, fullUv.y maps to X -> flow tangent in UV space is (-dzdx * aspect, -1)
-      const tU = -dzdx * (HEIGHT / WIDTH) * 0.16;
-      const tV = -1.0;
-      const tLen = Math.hypot(tU, tV) || 1;
-      const speed = h.channel * 0.92;
-      const fu = clamp((tU / tLen) * speed, -1, 1);
-      const fv = clamp((tV / tLen) * speed, -1, 1);
-
-      const o = (py * flowW + px) * 4;
-      flowBytes[o] = clamp(Math.round(128 + fu * 124), 1, 255);
-      flowBytes[o + 1] = clamp(Math.round(128 + fv * 124), 1, 255);
-      flowBytes[o + 2] = 128;
-      flowBytes[o + 3] = 255;
-
-      // TRAILS RGB Mask Texture:
-      // R: Raízes x in [40, 380], G: Correntes x in [-200, 140], B: Vagalumes x in [-520, -120]
-      const radialMask = 1 - smoothstep(18, 108, h.dist);
-      const organic = 0.72 + 0.28 * (noise2D(x * 0.025, z * 0.025, 7901) * 0.5 + 0.5);
-      const maskR = smoothstep(10, 110, x) * (1 - smoothstep(290, 410, x)) * radialMask * organic;
-      const maskG = smoothstep(-230, -130, x) * (1 - smoothstep(50, 170, x)) * radialMask * organic;
-      const maskB = smoothstep(-550, -440, x) * (1 - smoothstep(-200, -90, x)) * radialMask * organic;
-
-      maskBytes[o] = clamp(Math.round(saturate(maskR) * 255), 0, 255);
-      maskBytes[o + 1] = clamp(Math.round(saturate(maskG) * 255), 0, 255);
-      maskBytes[o + 2] = clamp(Math.round(saturate(maskB) * 255), 0, 255);
-      maskBytes[o + 3] = 255;
-    }
-  }
-
-  const flowTexture = createRGBA2DTexture(flowBytes, flowW, flowH, {
-    srgb: false,
-    mipmaps: false,
-    flipY: false
-  });
-  const trailsMaskTexture = createRGBA2DTexture(maskBytes, flowW, flowH, {
-    srgb: false,
-    mipmaps: false,
-    flipY: false
-  });
-
-  // D. SMOKE Seamless Wispy Aurora Texture (256x256, RepeatWrapping)
-  const smokeSize = 256;
-  const smokeBytes = new Uint8Array(smokeSize * smokeSize * 4);
-  for (let py = 0; py < smokeSize; py++) {
-    const v = py / smokeSize;
-    for (let px = 0; px < smokeSize; px++) {
-      const u = px / smokeSize;
-      const rCh = saturate(periodicFbm2(u, v, 4, 4, 8101) * 1.15 + 0.45);
-      const gCh = saturate(periodicFbm2(u + 0.23, v * 1.0, 4, 4, 8209) * 1.15 + 0.45);
-      const bCh = saturate(periodicFbm2(u + 0.57, v * 1.0, 4, 4, 8317) * 1.15 + 0.45);
-      const o = (py * smokeSize + px) * 4;
-      smokeBytes[o] = clamp(Math.round(Math.pow(rCh, 1.35) * 245), 0, 255);
-      smokeBytes[o + 1] = clamp(Math.round(Math.pow(gCh, 1.35) * 245), 0, 255);
-      smokeBytes[o + 2] = clamp(Math.round(Math.pow(bCh, 1.35) * 245), 0, 255);
-      smokeBytes[o + 3] = 255;
-    }
-  }
-  const smokeTexture = createRGBA2DTexture(smokeBytes, smokeSize, smokeSize, {
-    repeat: true,
-    mipmaps: false
-  });
-
-  // E. 3 Aurora/Mist Ribbon Geometries TRAIL_0..2 at y = 5 (attributes: position, offset, side, dist)
-  const trailRanges = [
-    [380, 40, 0.0],
-    [140, -200, 1.8],
-    [-120, -520, 3.6]
-  ];
-  const trailGeometries = trailRanges.map(([xStart, xEnd, phase]) => {
-    const steps = 110;
-    const posArr = new Float32Array((steps + 1) * 2 * 3);
-    const offArr = new Float32Array((steps + 1) * 2 * 3);
-    const sideArr = new Float32Array((steps + 1) * 2);
-    const distArr = new Float32Array((steps + 1) * 2);
-    const idxArr = new Uint16Array(steps * 6);
-
-    const pts = [];
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const x = mix(xStart, xEnd, t);
-      const z = evalScene2RiverZ(x) + Math.sin(t * Math.PI * 3.0 + phase) * 22;
-      const y = 5.0 + Math.sin(t * Math.PI * 2.0 + phase) * 1.2;
-      pts.push(new Vector3(x, y, z));
-    }
-
-    let cumDist = 0;
-    for (let i = 0; i <= steps; i++) {
-      if (i > 0) cumDist += pts[i].distanceTo(pts[i - 1]);
-      const pPrev = pts[Math.max(0, i - 1)];
-      const pNext = pts[Math.min(steps, i + 1)];
-      const tx = pNext.x - pPrev.x;
-      const tz = pNext.z - pPrev.z;
-      const len = Math.hypot(tx, tz) || 1;
-      const nx = -tz / len;
-      const nz = tx / len;
-
-      for (let s = 0; s < 2; s++) {
-        const sideVal = s === 0 ? -1 : 1;
-        const vIdx = i * 2 + s;
-        posArr[vIdx * 3] = pts[i].x;
-        posArr[vIdx * 3 + 1] = pts[i].y;
-        posArr[vIdx * 3 + 2] = pts[i].z;
-
-        offArr[vIdx * 3] = nx * sideVal;
-        offArr[vIdx * 3 + 1] = 0;
-        offArr[vIdx * 3 + 2] = nz * sideVal;
-
-        sideArr[vIdx] = sideVal;
-        distArr[vIdx] = cumDist;
-      }
-    }
-
-    let ptr = 0;
-    for (let i = 0; i < steps; i++) {
-      const a = i * 2;
-      const b = a + 1;
-      const c = a + 2;
-      const d = a + 3;
-      idxArr[ptr++] = a;
-      idxArr[ptr++] = b;
-      idxArr[ptr++] = c;
-      idxArr[ptr++] = b;
-      idxArr[ptr++] = d;
-      idxArr[ptr++] = c;
-    }
-
-    const g = new BufferGeometry();
-    g.setAttribute('position', new BufferAttribute(posArr, 3));
-    g.setAttribute('offset', new BufferAttribute(offArr, 3));
-    g.setAttribute('side', new BufferAttribute(sideArr, 1));
-    g.setAttribute('dist', new BufferAttribute(distArr, 1));
-    g.setIndex(new BufferAttribute(idxArr, 1));
-    g.computeBoundingSphere();
-    return g;
-  });
+  let phase = 0; // 0: 6 geometries, 1: 6 tile textures (tileIdx 0..5, subPhase 0 coarse / 1 full-res), 2: flow+mask+smoke+trails
+  let tileIdx = 0;
+  let tileSubPhase = 0;
+  let rowCursor = 0;
+  let currentBytes = null;
+  let flowTexture = null;
+  let trailsMaskTexture = null;
+  let smokeTexture = null;
+  let trailGeometries = null;
+  let result = null;
 
   return {
-    geometries,
-    textures,
-    flowTexture,
-    trailsMaskTexture,
-    smokeTexture,
-    trailGeometries
+    step(deadline) {
+      if (result) return true;
+
+      if (phase === 0) {
+        const segX = 64;
+        const segZ = 64;
+        const cols = segZ + 1;
+        const rows = segX + 1;
+        const inv2StepX = segX / (2 * WIDTH);
+        const inv2StepZ = segZ / (2 * WIDTH);
+        const gridY = new Float32Array(rows * cols);
+
+        while (tileIdx < 6) {
+          const xMax = (3 - tileIdx) * WIDTH;
+          const xMin = (2 - tileIdx) * WIDTH;
+          const vertCount = rows * cols;
+          const positions = new Float32Array(vertCount * 3);
+          const normals = new Float32Array(vertCount * 3);
+          const uvs = new Float32Array(vertCount * 2);
+
+          for (let ix = 0; ix < rows; ix++) {
+            const x = mix(xMin, xMax, ix / segX);
+            const rz = evalScene2RiverZ(x);
+            const riverWidth = 22 + 6 * Math.sin(x * 0.011 + 1.7);
+            const rowOff = ix * cols;
+            for (let iz = 0; iz < cols; iz++) {
+              const z = mix(-125, 125, iz / segZ);
+              evalScene2HeightWithRowInto(x, z, rz, riverWidth);
+              gridY[rowOff + iz] = _s2Y;
+            }
+          }
+
+          for (let ix = 0; ix < rows; ix++) {
+            const ix0 = ix > 0 ? ix - 1 : 0;
+            const ix1 = ix < segX ? ix + 1 : segX;
+            const uRow = ix / segX;
+            const x = mix(xMin, xMax, uRow);
+            const rowOff = ix * cols;
+            const r0 = ix0 * cols;
+            const r1 = ix1 * cols;
+            for (let iz = 0; iz < cols; iz++) {
+              const iz0 = iz > 0 ? iz - 1 : 0;
+              const iz1 = iz < segZ ? iz + 1 : segZ;
+              const uCol = iz / segZ;
+              const z = mix(-125, 125, uCol);
+              const idx = rowOff + iz;
+              const y = gridY[idx];
+
+              const dx = (gridY[r1 + iz] - gridY[r0 + iz]) * inv2StepX;
+              const dz = (gridY[rowOff + iz1] - gridY[rowOff + iz0]) * inv2StepZ;
+              const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+
+              positions[idx * 3] = x;
+              positions[idx * 3 + 1] = y;
+              positions[idx * 3 + 2] = z;
+              normals[idx * 3] = -dx * inv;
+              normals[idx * 3 + 1] = inv;
+              normals[idx * 3 + 2] = -dz * inv;
+              uvs[idx * 2] = uCol;
+              uvs[idx * 2 + 1] = uRow;
+            }
+          }
+
+          const indices = new Uint16Array(segX * segZ * 6);
+          let ptr = 0;
+          for (let ix = 0; ix < segX; ix++) {
+            const rowOff = ix * cols;
+            for (let iz = 0; iz < segZ; iz++) {
+              const a = rowOff + iz;
+              const b = a + 1;
+              const c = a + cols;
+              const d = c + 1;
+              indices[ptr++] = a;
+              indices[ptr++] = b;
+              indices[ptr++] = c;
+              indices[ptr++] = b;
+              indices[ptr++] = d;
+              indices[ptr++] = c;
+            }
+          }
+
+          const geom = new BufferGeometry();
+          geom.setAttribute('position', new BufferAttribute(positions, 3));
+          geom.setAttribute('normal', new BufferAttribute(normals, 3));
+          geom.setAttribute('uv', new BufferAttribute(uvs, 2));
+          geom.setIndex(new BufferAttribute(indices, 1));
+          geom.computeBoundingSphere();
+          geometries[tileIdx] = geom;
+          tileIdx++;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+
+        phase = 1;
+        tileIdx = 0;
+        tileSubPhase = 0;
+        rowCursor = 0;
+      }
+
+      if (phase === 1) {
+        const invTex = 1 / texSize;
+        const tileStepX = HEIGHT / 6;
+        const coarseStepM = tileStepX / (coarseN - 1); // ~0.9766m (close to original eps = 1.2m)
+        const invCoarseSpan = 1 / (coarseN - 1);
+        const invCoarseStep2 = 1 / (2 * coarseStepM);
+        const invCoarseStep1 = 1 / coarseStepM;
+
+        while (tileIdx < 6) {
+          const tileBaseX = ((5 - tileIdx) / 6 - 0.5) * HEIGHT;
+
+          if (tileSubPhase === 0) {
+            if (!currentBytes) currentBytes = new Uint8Array(texSize * texSize * 4);
+            while (rowCursor < coarseN) {
+              const gyEnd = Math.min(coarseN, rowCursor + 32);
+              for (let gy = rowCursor; gy < gyEnd; gy++) {
+                const localV = gy * invCoarseSpan;
+                const x = tileBaseX + localV * tileStepX;
+                const rz = evalScene2RiverZ(x);
+                const riverWidth = 22 + 6 * Math.sin(x * 0.011 + 1.7);
+                const rowOff = gy * coarseN;
+                for (let gx = 0; gx < coarseN; gx++) {
+                  const z = (gx * invCoarseSpan - 0.5) * WIDTH;
+                  evalScene2HeightWithRowInto(x, z, rz, riverWidth);
+                  const ci = rowOff + gx;
+                  coarseY[ci] = _s2Y;
+                  coarseCh[ci] = _s2Channel;
+                  coarseTer[ci] = _s2Terrace;
+                  coarseDist[ci] = _s2Dist;
+                }
+              }
+              rowCursor = gyEnd;
+              if (deadline && performance.now() >= deadline) return false;
+            }
+            tileSubPhase = 1;
+            rowCursor = 0;
+          }
+
+          if (tileSubPhase === 1) {
+            const bytes = currentBytes;
+            const scaleToCoarse = (coarseN - 1) * invTex;
+            while (rowCursor < texSize) {
+              const pyEnd = Math.min(texSize, rowCursor + 32);
+              for (let py = rowCursor; py < pyEnd; py++) {
+                const localV = (py + 0.5) * invTex;
+                const x = tileBaseX + localV * tileStepX;
+                const rz = evalScene2RiverZ(x);
+
+                const bioMix = 0.5 + 0.5 * Math.sin(x * 0.0055);
+                const bioR = 24 + 68 * bioMix;
+                const bioG = 212 - 44 * bioMix;
+                const bioB = 248 + 7 * bioMix;
+
+                const fy = (py + 0.5) * scaleToCoarse;
+                const gy0 = fy | 0;
+                const gy1 = gy0 + 1 < coarseN ? gy0 + 1 : gy0;
+                const ty = fy - gy0;
+                const gyPrev = gy0 > 0 ? gy0 - 1 : 0;
+                const gyNext = gy0 + 1 < coarseN ? gy0 + 1 : coarseN - 1;
+                const invStepX = gyNext - gyPrev === 2 ? invCoarseStep2 : invCoarseStep1;
+
+                const row0 = gy0 * coarseN;
+                const row1 = gy1 * coarseN;
+                const rowPrev = gyPrev * coarseN;
+                const rowNext = gyNext * coarseN;
+                const outRow = py * texSize;
+                const xStrata = x * 0.055;
+                const xCanopy = x * 0.14;
+                const xRiver = x * 0.05;
+
+                for (let px = 0; px < texSize; px++) {
+                  const fullU = (px + 0.5) * invTex;
+                  const z = (fullU - 0.5) * WIDTH;
+
+                  const fx = (px + 0.5) * scaleToCoarse;
+                  const gx0 = fx | 0;
+                  const gx1 = gx0 + 1 < coarseN ? gx0 + 1 : gx0;
+                  const tx = fx - gx0;
+
+                  const i00 = row0 + gx0;
+                  const i10 = row0 + gx1;
+                  const i01 = row1 + gx0;
+                  const i11 = row1 + gx1;
+
+                  const ch0 = coarseCh[i00] + (coarseCh[i10] - coarseCh[i00]) * tx;
+                  const ch1 = coarseCh[i01] + (coarseCh[i11] - coarseCh[i01]) * tx;
+                  const channel = ch0 + (ch1 - ch0) * ty;
+
+                  const ter0 = coarseTer[i00] + (coarseTer[i10] - coarseTer[i00]) * tx;
+                  const ter1 = coarseTer[i01] + (coarseTer[i11] - coarseTer[i01]) * tx;
+                  const canyonTerrace = ter0 + (ter1 - ter0) * ty;
+
+                  const d0 = coarseDist[i00] + (coarseDist[i10] - coarseDist[i00]) * tx;
+                  const d1 = coarseDist[i01] + (coarseDist[i11] - coarseDist[i01]) * tx;
+                  const dist = d0 + (d1 - d0) * ty;
+
+                  const gxPrev = gx0 > 0 ? gx0 - 1 : 0;
+                  const gxNext = gx0 + 1 < coarseN ? gx0 + 1 : coarseN - 1;
+                  const invStepZ = gxNext - gxPrev === 2 ? invCoarseStep2 : invCoarseStep1;
+
+                  // Smooth normal directly from heightfield grid (12x fewer evaluations)
+                  const dx = (coarseY[rowNext + gx0] - coarseY[rowPrev + gx0]) * invStepX;
+                  const dz = (coarseY[row0 + gxNext] - coarseY[row0 + gxPrev]) * invStepZ;
+                  const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+                  const ndl = saturate((-dx * lx + ly - dz * lz) * inv);
+
+                  const canopyNoise = canyonTerrace > 0.001 ? ridged2(xCanopy, z * 0.14, 3, 7717) : 0;
+                  const baseMix = canyonTerrace * canopyNoise;
+                  let r = 6 + 14 * baseMix;
+                  let g = 11 + 27 * baseMix;
+                  let b = 24 + 38 * baseMix;
+
+                  if (ndl > 0.001 && channel < 0.999) {
+                    const strata = ridged2(xStrata, z * 0.055, 3, 7603);
+                    const moonSlate = saturate(POW_13_LUT[(ndl * 256 + 0.5) | 0] * (0.45 + 0.55 * strata) * (1 - channel * 0.85));
+                    r += (98 - r) * moonSlate;
+                    g += (138 - g) * moonSlate;
+                    b += (192 - b) * moonSlate;
+                  }
+
+                  const bankGlow = smoothstep(8, 0, Math.abs(dist - 16)) * 0.22;
+                  if (channel > 0.005 || bankGlow > 0.001) {
+                    let glow = bankGlow;
+                    if (channel > 0.005) {
+                      const riverCore = POW_145_LUT[(channel * 256 + 0.5) | 0];
+                      const riverCurrent = 0.5 + 0.5 * Math.sin((z - rz) * 0.42 + fbm2(xRiver, z * 0.05, 3, 7823) * 4.5);
+                      glow += riverCore * (0.48 + 0.68 * riverCurrent);
+                    }
+                    const sg = glow > 1 ? 1 : glow;
+                    r += (bioR - r) * sg;
+                    g += (bioG - g) * sg;
+                    b += (bioB - b) * sg;
+                  }
+
+                  const o = (outRow + px) << 2;
+                  const cr = (r + 0.5) | 0;
+                  const cg = (g + 0.5) | 0;
+                  const cb = (b + 0.5) | 0;
+                  bytes[o] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+                  bytes[o + 1] = cg < 0 ? 0 : cg > 255 ? 255 : cg;
+                  bytes[o + 2] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+                  bytes[o + 3] = 255;
+                }
+              }
+              rowCursor = pyEnd;
+              if (deadline && performance.now() >= deadline) return false;
+            }
+
+            textures[tileIdx] = createRGBA2DTexture(bytes, texSize, texSize, {
+              srgb: true,
+              mipmaps: false,
+              flipY: false
+            });
+            currentBytes = null;
+            tileIdx++;
+            tileSubPhase = 0;
+            rowCursor = 0;
+          }
+        }
+        phase = 2;
+      }
+
+      if (phase === 2) {
+        // C. FLOW RG Texture & TRAILS Mask (256x512, analytical channel/dist -> zero terrain noise calls, bit-exact)
+        const flowW = 256;
+        const flowH = 512;
+        const flowBytes = new Uint8Array(flowW * flowH * 4);
+        const maskBytes = new Uint8Array(flowW * flowH * 4);
+        const aspectRatio = (HEIGHT / WIDTH) * 0.16;
+
+        for (let py = 0; py < flowH; py++) {
+          const fullV = (py + 0.5) / flowH;
+          const x = (fullV - 0.5) * HEIGHT;
+          const rz = evalScene2RiverZ(x);
+          const riverWidth = 22 + 6 * Math.sin(x * 0.011 + 1.7);
+          const chLo = riverWidth * 0.35;
+          const chHi = riverWidth * 1.45;
+          const dzdx = evalScene2RiverDeriv(x);
+          const tU = -dzdx * aspectRatio;
+          const tV = -1.0;
+          const invTLen = 1 / Math.sqrt(tU * tU + tV * tV);
+          const nU = tU * invTLen;
+          const nV = tV * invTLen;
+
+          const xMaskR = smoothstep(10, 110, x) * (1 - smoothstep(290, 410, x));
+          const xMaskG = smoothstep(-230, -130, x) * (1 - smoothstep(50, 170, x));
+          const xMaskB = smoothstep(-550, -440, x) * (1 - smoothstep(-200, -90, x));
+          const anyXMask = xMaskR > 0 || xMaskG > 0 || xMaskB > 0;
+          const xOrg = x * 0.025;
+          const rowOff = py * flowW;
+
+          for (let px = 0; px < flowW; px++) {
+            const fullU = (px + 0.5) / flowW;
+            const z = (fullU - 0.5) * WIDTH;
+            const dist = Math.abs(z - rz);
+            const channel = 1 - smoothstep(chLo, chHi, dist);
+
+            const speed = channel * 0.92;
+            const fu = clamp(nU * speed, -1, 1);
+            const fv = clamp(nV * speed, -1, 1);
+
+            const o = (rowOff + px) << 2;
+            flowBytes[o] = clamp(Math.round(128 + fu * 124), 1, 255);
+            flowBytes[o + 1] = clamp(Math.round(128 + fv * 124), 1, 255);
+            flowBytes[o + 2] = 128;
+            flowBytes[o + 3] = 255;
+
+            if (anyXMask && dist < 108) {
+              const radialMask = 1 - smoothstep(18, 108, dist);
+              const organic = 0.72 + 0.28 * (noise2D(xOrg, z * 0.025, 7901) * 0.5 + 0.5);
+              const radOrg = radialMask * organic;
+              maskBytes[o] = clamp(Math.round(saturate(xMaskR * radOrg) * 255), 0, 255);
+              maskBytes[o + 1] = clamp(Math.round(saturate(xMaskG * radOrg) * 255), 0, 255);
+              maskBytes[o + 2] = clamp(Math.round(saturate(xMaskB * radOrg) * 255), 0, 255);
+            }
+            maskBytes[o + 3] = 255;
+          }
+        }
+
+        flowTexture = createRGBA2DTexture(flowBytes, flowW, flowH, {
+          srgb: false,
+          mipmaps: false,
+          flipY: false
+        });
+        trailsMaskTexture = createRGBA2DTexture(maskBytes, flowW, flowH, {
+          srgb: false,
+          mipmaps: false,
+          flipY: false
+        });
+
+        // D. SMOKE Seamless Wispy Aurora Texture (256x256, RepeatWrapping)
+        const smokeSize = 256;
+        const smokeBytes = new Uint8Array(smokeSize * smokeSize * 4);
+        const invSmoke = 1 / smokeSize;
+        for (let py = 0; py < smokeSize; py++) {
+          const v = py * invSmoke;
+          const rowOff = py * smokeSize;
+          for (let px = 0; px < smokeSize; px++) {
+            const u = px * invSmoke;
+            const rCh = saturate(periodicFbm2(u, v, 4, 4, 8101) * 1.15 + 0.45);
+            const gCh = saturate(periodicFbm2(u + 0.23, v, 4, 4, 8209) * 1.15 + 0.45);
+            const bCh = saturate(periodicFbm2(u + 0.57, v, 4, 4, 8317) * 1.15 + 0.45);
+            const o = (rowOff + px) << 2;
+            smokeBytes[o] = clamp(Math.round(Math.pow(rCh, 1.35) * 245), 0, 255);
+            smokeBytes[o + 1] = clamp(Math.round(Math.pow(gCh, 1.35) * 245), 0, 255);
+            smokeBytes[o + 2] = clamp(Math.round(Math.pow(bCh, 1.35) * 245), 0, 255);
+            smokeBytes[o + 3] = 255;
+          }
+        }
+        smokeTexture = createRGBA2DTexture(smokeBytes, smokeSize, smokeSize, {
+          repeat: true,
+          mipmaps: false
+        });
+
+        // E. 3 Aurora/Mist Ribbon Geometries TRAIL_0..2 at y = 5
+        const trailRanges = [
+          [380, 40, 0.0],
+          [140, -200, 1.8],
+          [-120, -520, 3.6]
+        ];
+        trailGeometries = trailRanges.map(([xStart, xEnd, phaseVal]) => {
+          const steps = 110;
+          const posArr = new Float32Array((steps + 1) * 2 * 3);
+          const offArr = new Float32Array((steps + 1) * 2 * 3);
+          const sideArr = new Float32Array((steps + 1) * 2);
+          const distArr = new Float32Array((steps + 1) * 2);
+          const idxArr = new Uint16Array(steps * 6);
+
+          const ptsX = new Float32Array(steps + 1);
+          const ptsY = new Float32Array(steps + 1);
+          const ptsZ = new Float32Array(steps + 1);
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps;
+            const x = mix(xStart, xEnd, t);
+            ptsX[i] = x;
+            ptsY[i] = 5.0 + Math.sin(t * Math.PI * 2.0 + phaseVal) * 1.2;
+            ptsZ[i] = evalScene2RiverZ(x) + Math.sin(t * Math.PI * 3.0 + phaseVal) * 22;
+          }
+
+          let cumDist = 0;
+          for (let i = 0; i <= steps; i++) {
+            if (i > 0) {
+              const ddx = ptsX[i] - ptsX[i - 1];
+              const ddy = ptsY[i] - ptsY[i - 1];
+              const ddz = ptsZ[i] - ptsZ[i - 1];
+              cumDist += Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+            }
+            const iPrev = i > 0 ? i - 1 : 0;
+            const iNext = i < steps ? i + 1 : steps;
+            const tx = ptsX[iNext] - ptsX[iPrev];
+            const tz = ptsZ[iNext] - ptsZ[iPrev];
+            const len = Math.sqrt(tx * tx + tz * tz) || 1;
+            const nx = -tz / len;
+            const nz = tx / len;
+
+            for (let s = 0; s < 2; s++) {
+              const sideVal = s === 0 ? -1 : 1;
+              const vIdx = i * 2 + s;
+              posArr[vIdx * 3] = ptsX[i];
+              posArr[vIdx * 3 + 1] = ptsY[i];
+              posArr[vIdx * 3 + 2] = ptsZ[i];
+
+              offArr[vIdx * 3] = nx * sideVal;
+              offArr[vIdx * 3 + 1] = 0;
+              offArr[vIdx * 3 + 2] = nz * sideVal;
+
+              sideArr[vIdx] = sideVal;
+              distArr[vIdx] = cumDist;
+            }
+          }
+
+          let ptr = 0;
+          for (let i = 0; i < steps; i++) {
+            const a = i * 2;
+            const b = a + 1;
+            const c = a + 2;
+            const d = a + 3;
+            idxArr[ptr++] = a;
+            idxArr[ptr++] = b;
+            idxArr[ptr++] = c;
+            idxArr[ptr++] = b;
+            idxArr[ptr++] = d;
+            idxArr[ptr++] = c;
+          }
+
+          const g = new BufferGeometry();
+          g.setAttribute('position', new BufferAttribute(posArr, 3));
+          g.setAttribute('offset', new BufferAttribute(offArr, 3));
+          g.setAttribute('side', new BufferAttribute(sideArr, 1));
+          g.setAttribute('dist', new BufferAttribute(distArr, 1));
+          g.setIndex(new BufferAttribute(idxArr, 1));
+          g.computeBoundingSphere();
+          return g;
+        });
+
+        result = {
+          geometries,
+          textures,
+          flowTexture,
+          trailsMaskTexture,
+          smokeTexture,
+          trailGeometries
+        };
+        return true;
+      }
+
+      return true;
+    },
+    getResult() {
+      return result;
+    }
   };
+}
+
+function buildScene2Assets() {
+  const stepper = createScene2AssetsStepper();
+  stepper.step(0);
+  return stepper.getResult();
 }
 
 // ============================================================================
 // 5. Scene 3 — Night Mirror Lake (SC_03_WATER z up to +1180 + SC_03_LAND) & Clouds
 // ============================================================================
-function evalScene3LandHeight(x, z) {
+let _s3Y = 0;
+let _s3LandMask = 0;
+let _s3WaterMask = 1;
+let _s3Ridge = 0;
+
+function evalScene3LandHeightInto(x, z) {
   // Open central mirror lake channel reflecting HeroMountain + wide pure-water foreground basin (z: +260..+1180)
-  const ax = Math.abs(x);
+  const ax = x < 0 ? -x : x;
   const foreBasin = smoothstep(240, 540, z);
   const lateralShore = smoothstep(mix(155, 640, foreBasin), mix(340, 960, foreBasin), ax);
-  const farShore = smoothstep(-640, -780, z) * (1 - 0.55 * Math.exp(-(x * x) / (260 * 260)));
+  const farShoreBase = smoothstep(-640, -780, z);
+  const farShore = farShoreBase > 0 ? farShoreBase * (1 - 0.55 * Math.exp(-(x * x) * (1 / 67600))) : 0;
 
-  // Scenic rocky pine islands flanking the mid-lake reflection corridor (z < +160 so pure foreground water stays 100% open)
-  const isl1 = Math.exp(-(Math.pow((x + 225) / 72, 2) + Math.pow((z + 180) / 88, 2)));
-  const isl2 = Math.exp(-(Math.pow((x - 235) / 68, 2) + Math.pow((z + 340) / 92, 2)));
-  const isl3 = Math.exp(-(Math.pow((x + 195) / 56, 2) + Math.pow((z - 95) / 64, 2)));
-  const isl4 = Math.exp(-(Math.pow((x - 205) / 58, 2) + Math.pow((z - 40) / 72, 2)));
-  const islands = saturate((isl1 + isl2 + isl3 + isl4) * 1.15);
+  // Scenic rocky pine islands flanking the mid-lake reflection corridor (only nonzero near z in [-620..+320])
+  let islands = 0;
+  if (z > -640 && z < 340 && ax < 520) {
+    const d1x = (x + 225) * (1 / 72);
+    const d1z = (z + 180) * (1 / 88);
+    const d2x = (x - 235) * (1 / 68);
+    const d2z = (z + 340) * (1 / 92);
+    const d3x = (x + 195) * (1 / 56);
+    const d3z = (z - 95) * (1 / 64);
+    const d4x = (x - 205) * (1 / 58);
+    const d4z = (z - 40) * (1 / 72);
+    const isl1 = Math.exp(-(d1x * d1x + d1z * d1z));
+    const isl2 = Math.exp(-(d2x * d2x + d2z * d2z));
+    const isl3 = Math.exp(-(d3x * d3x + d3z * d3z));
+    const isl4 = Math.exp(-(d4x * d4x + d4z * d4z));
+    islands = saturate((isl1 + isl2 + isl3 + isl4) * 1.15);
+  }
 
-  const landMask = saturate(Math.max(lateralShore, farShore, islands));
+  let landMask = lateralShore > farShore ? lateralShore : farShore;
+  if (islands > landMask) landMask = islands;
+  if (landMask > 1) landMask = 1;
+
+  // Exact early-out over open mirror water: landMask === 0 => landElevation === 0, y === -50, waterMask === 1
+  if (landMask <= 1e-6) {
+    _s3Y = -50;
+    _s3LandMask = 0;
+    _s3WaterMask = 1;
+    _s3Ridge = 0;
+    return;
+  }
+
   const ridge = ridged2(x * 0.0055 + 4.2, z * 0.0055 - 2.9, 5, 9103);
   const rock = fbm2(x * 0.018, z * 0.018, 3, 9209);
 
-  // Water sits at y = -35; submerged lakebed at -52 rises smoothly above -35 on shores/islands
   const landElevation = (26 + ridge * 92 + rock * 14) * Math.pow(landMask, 1.15);
-  const y = -50 + landElevation;
-  // Water coastal mask: 0 right against rocky shores/islands -> 1 in open mirror water
-  const waterMask = saturate(1 - smoothstep(-45, -33.5, y));
-  return { y: clamp(y, -52, 88), landMask, waterMask, ridge };
+  const y = clamp(-50 + landElevation, -52, 88);
+  _s3Y = y;
+  _s3LandMask = landMask;
+  _s3WaterMask = saturate(1 - smoothstep(-45, -33.5, y));
+  _s3Ridge = ridge;
 }
 
-function buildScene3Assets() {
+function evalScene3LandHeight(x, z) {
+  evalScene3LandHeightInto(x, z);
+  return {
+    y: _s3Y,
+    landMask: _s3LandMask,
+    waterMask: _s3WaterMask,
+    ridge: _s3Ridge
+  };
+}
+
+function createScene3AssetsStepper() {
   const minX = -1750;
   const maxX = 1750;
   const minZ = -1150;
   const maxZ = 1180;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
 
-  // A. SC_03_WATER at y = -35 covering z in [-1150, +1180] with high-density mesh for 3D close-up waves
-  const wSegX = 160;
-  const wSegZ = 148;
-  const wCols = wSegX + 1;
-  const wRows = wSegZ + 1;
-  const wCount = wCols * wRows;
-
-  const wPos = new Float32Array(wCount * 3);
-  const wNor = new Float32Array(wCount * 3);
-  const wUv = new Float32Array(wCount * 2);
-  const wMask = new Float32Array(wCount);
-
-  for (let iz = 0; iz < wRows; iz++) {
-    const vz = iz / wSegZ;
-    const z = mix(minZ, maxZ, vz);
-    for (let ix = 0; ix < wCols; ix++) {
-      const ux = ix / wSegX;
-      const x = mix(minX, maxX, ux);
-      const idx = iz * wCols + ix;
-      const h = evalScene3LandHeight(x, z);
-
-      wPos[idx * 3] = x;
-      wPos[idx * 3 + 1] = -35.0;
-      wPos[idx * 3 + 2] = z;
-
-      wNor[idx * 3] = 0;
-      wNor[idx * 3 + 1] = 1;
-      wNor[idx * 3 + 2] = 0;
-
-      wUv[idx * 2] = ux;
-      wUv[idx * 2 + 1] = mix(0.98, 0.02, vz);
-      wMask[idx] = h.waterMask;
-    }
-  }
-
-  const wIdx = new Uint32Array(wSegX * wSegZ * 6);
-  let wPtr = 0;
-  for (let iz = 0; iz < wSegZ; iz++) {
-    for (let ix = 0; ix < wSegX; ix++) {
-      const a = iz * wCols + ix;
-      const b = a + 1;
-      const c = a + wCols;
-      const d = c + 1;
-      wIdx[wPtr++] = a;
-      wIdx[wPtr++] = c;
-      wIdx[wPtr++] = b;
-      wIdx[wPtr++] = b;
-      wIdx[wPtr++] = c;
-      wIdx[wPtr++] = d;
-    }
-  }
-
-  const waterGeometry = new BufferGeometry();
-  waterGeometry.setAttribute('position', new BufferAttribute(wPos, 3));
-  waterGeometry.setAttribute('normal', new BufferAttribute(wNor, 3));
-  waterGeometry.setAttribute('uv', new BufferAttribute(wUv, 2));
-  waterGeometry.setAttribute('mask', new BufferAttribute(wMask, 1));
-  waterGeometry.setIndex(new BufferAttribute(wIdx, 1));
-  waterGeometry.computeBoundingSphere();
-
-  // B. SC_03_LAND Rocky Shores, Promontories & Islands + ~380 3D Night Pines
-  const landBuilder = new MeshBuilder(false);
-  const lSegX = 128;
-  const lSegZ = 96;
-  const lCols = lSegX + 1;
-  const lRows = lSegZ + 1;
-  const lGrid = new Float32Array(lCols * lRows * 3);
-
-  for (let iz = 0; iz < lRows; iz++) {
-    const vz = iz / lSegZ;
-    const z = mix(minZ, maxZ, vz);
-    for (let ix = 0; ix < lCols; ix++) {
-      const ux = ix / lSegX;
-      const x = mix(minX, maxX, ux);
-      const idx = iz * lCols + ix;
-      lGrid[idx * 3] = x;
-      lGrid[idx * 3 + 1] = evalScene3LandHeight(x, z).y;
-      lGrid[idx * 3 + 2] = z;
-    }
-  }
-
-  for (let iz = 0; iz < lRows; iz++) {
-    const iz0 = Math.max(0, iz - 1);
-    const iz1 = Math.min(lSegZ, iz + 1);
-    const vz = iz / lSegZ;
-    for (let ix = 0; ix < lCols; ix++) {
-      const ix0 = Math.max(0, ix - 1);
-      const ix1 = Math.min(lSegX, ix + 1);
-      const ux = ix / lSegX;
-      const idx = iz * lCols + ix;
-
-      const yL = lGrid[(iz * lCols + ix0) * 3 + 1];
-      const yR = lGrid[(iz * lCols + ix1) * 3 + 1];
-      const yU = lGrid[(iz0 * lCols + ix) * 3 + 1];
-      const yD = lGrid[(iz1 * lCols + ix) * 3 + 1];
-      const dx = (yR - yL) / ((2 * (maxX - minX)) / lSegX);
-      const dz = (yD - yU) / ((2 * (maxZ - minZ)) / lSegZ);
-      const inv = 1 / Math.hypot(-dx, 1, -dz);
-
-      landBuilder.addVertex(
-        lGrid[idx * 3],
-        lGrid[idx * 3 + 1],
-        lGrid[idx * 3 + 2],
-        -dx * inv,
-        inv,
-        -dz * inv,
-        ux,
-        mix(0.98, 0.02, vz)
-      );
-    }
-  }
-
-  for (let iz = 0; iz < lSegZ; iz++) {
-    for (let ix = 0; ix < lSegX; ix++) {
-      const a = iz * lCols + ix;
-      const b = a + 1;
-      const c = a + lCols;
-      const d = c + 1;
-      // Only emit triangles where at least one vertex emerges near/above waterline (-38)
-      if (
-        lGrid[a * 3 + 1] > -38.5 ||
-        lGrid[b * 3 + 1] > -38.5 ||
-        lGrid[c * 3 + 1] > -38.5 ||
-        lGrid[d * 3 + 1] > -38.5
-      ) {
-        landBuilder.addTri(a, c, b);
-        landBuilder.addTri(b, c, d);
-      }
-    }
-  }
-
-  const landGeometry = landBuilder.toBufferGeometry();
-  landGeometry.computeBoundingSphere();
-
-  // C. 1024x1024 Deep Nocturnal Mirror Lake & Moonlit Rocky Shore Texture
   const size = 1024;
+  const coarseN = 513; // Half-res land heightfield + full-res 1024x1024 shoreline strata & lake reflection
+  const abysN = 257;   // Ultra-low-frequency abyssal FBM (freq 0.0022 -> ~130px wavelength)
+  const wnSize = 512;
+
+  let phase = 0; // 0: water+land geom, 1: coarse land + abyssal grids, 2: 1024x1024 lakeTexture, 3: 512x512 waterNormalTexture
+  let cursor = 0;
+  let waterGeometry = null;
+  let landGeometry = null;
+  let lakeTexture = null;
+  let result = null;
+
+  const coarseY = new Float32Array(coarseN * coarseN);
+  const coarseWMask = new Float32Array(coarseN * coarseN);
+  const abysGrid = new Float32Array(abysN * abysN);
   const bytes = new Uint8Array(size * size * 4);
+  const wnHeight = new Float32Array(wnSize * wnSize);
+  const wnBytes = new Uint8Array(wnSize * wnSize * 4);
+
   const lx = 0.54;
   const ly = 0.68;
   const lz = 0.49;
 
-  // Smooth low-frequency analytical silhouette of HeroMountain above waterline (y = -35) for silky lake reflection
   const evalHeroReflectionSilhouette = (sx, sz) => {
-    const mainCone = Math.max(0, 1 - Math.abs(sx) / 305);
-    const mainH = Math.pow(mainCone, 1.48) * 308;
+    const mainCone = Math.max(0, 1 - Math.abs(sx) * (1 / 305));
+    const mainH = mainCone > 0 ? Math.pow(mainCone, 1.48) * 308 : 0;
 
-    const westCone = Math.max(0, 1 - Math.abs(sx + 355) / 235);
-    const westH = Math.pow(westCone, 1.62) * 168;
+    const westCone = Math.max(0, 1 - Math.abs(sx + 355) * (1 / 235));
+    const westH = westCone > 0 ? Math.pow(westCone, 1.62) * 168 : 0;
 
-    const northCone = Math.max(0, 1 - Math.abs(sx + 75) / 240);
-    const northH = Math.pow(northCone, 1.52) * 215;
+    const northCone = Math.max(0, 1 - Math.abs(sx + 75) * (1 / 240));
+    const northH = northCone > 0 ? Math.pow(northCone, 1.52) * 215 : 0;
 
-    const eastCone = Math.max(0, 1 - Math.abs(sx - 620) / 225);
-    const eastH = Math.pow(eastCone, 1.6) * 172;
+    const eastCone = Math.max(0, 1 - Math.abs(sx - 620) * (1 / 225));
+    const eastH = eastCone > 0 ? Math.pow(eastCone, 1.6) * 172 : 0;
 
-    const env = Math.max(mainCone, northCone * 0.85, westCone, eastCone);
+    let env = mainCone;
+    if (northCone * 0.85 > env) env = northCone * 0.85;
+    if (westCone > env) env = westCone;
+    if (eastCone > env) env = eastCone;
+    if (env <= 0) return 0;
+
     const smoothContour = fbm2(sx * 0.0036, sz * 0.0024, 3, 9907) * 22 * env;
-    return Math.max(mainH, northH * 0.92, westH + mainH * 0.16, eastH + mainH * 0.1) + smoothContour;
+    let peak = mainH;
+    const nH = northH * 0.92;
+    const wH = westH + mainH * 0.16;
+    const eH = eastH + mainH * 0.1;
+    if (nH > peak) peak = nH;
+    if (wH > peak) peak = wH;
+    if (eH > peak) peak = eH;
+    return peak + smoothContour;
   };
-
-  for (let py = 0; py < size; py++) {
-    const shaderV = 1 - py / (size - 1);
-    const vz = saturate((0.98 - shaderV) / 0.96);
-    const z = mix(minZ, maxZ, vz);
-    for (let px = 0; px < size; px++) {
-      const u = px / (size - 1);
-      const o = (py * size + px) * 4;
-      const x = mix(minX, maxX, u);
-      const hC = evalScene3LandHeight(x, z);
-
-      if (hC.y > -35.2) {
-        // Rocky Lakeside Shore & Wet Moonlit Pebbles/Cliffs
-        const eps = 4.5;
-        const hX = evalScene3LandHeight(x + eps, z);
-        const hZ = evalScene3LandHeight(x, z + eps);
-        const dx = (hX.y - hC.y) / eps;
-        const dz = (hZ.y - hC.y) / eps;
-        const inv = 1 / Math.hypot(-dx, 1, -dz);
-        const ndl = saturate((-dx * lx + ly - dz * lz) * inv);
-        const strata = ridged2(x * 0.03, z * 0.03, 3, 9851);
-        const wetEdge = 1 - smoothstep(-35.2, -29.0, hC.y);
-
-        let r = mix(9, 118, Math.pow(ndl, 1.2) * (0.5 + 0.5 * strata));
-        let g = mix(16, 154, Math.pow(ndl, 1.2) * (0.5 + 0.5 * strata));
-        let b = mix(32, 206, Math.pow(ndl, 1.2) * (0.5 + 0.5 * strata));
-
-        // Wet shoreline obsidian reflection & subtle cyan lichen
-        r = mix(r, 18, wetEdge * 0.55);
-        g = mix(g, 62, wetEdge * 0.55);
-        b = mix(b, 96, wetEdge * 0.55);
-
-        bytes[o] = clamp(Math.round(r), 0, 255);
-        bytes[o + 1] = clamp(Math.round(g), 0, 255);
-        bytes[o + 2] = clamp(Math.round(b), 0, 255);
-        bytes[o + 3] = 255;
-      } else {
-        // 1. Silky Abyssal Lake Base (#040b1a -> #0b2040) — zero high-frequency noise, zero ridged stippling
-        const abyssalFbm = saturate(fbm2(x * 0.0022, z * 0.0022, 3, 9949) * 0.85 + 0.5);
-        const horizonGrad = smoothstep(520, -720, z);
-        const baseMix = saturate(abyssalFbm * 0.58 + horizonGrad * 0.42);
-
-        let r = mix(4, 11, baseMix) + horizonGrad * 3;
-        let g = mix(11, 32, baseMix) + horizonGrad * 7;
-        let b = mix(26, 64, baseMix) + horizonGrad * 14;
-
-        // 2. Inverted Painterly Mirror Reflection of Central HeroMountain (RGB(22,48,92) base -> RGB(82,128,192) moonlit crest)
-        const dzMirror = Math.max(0, z + 690);
-        const xSample = x / (1 + dzMirror * 0.00028);
-        const reflElev = dzMirror * 0.34;
-        const profileH = evalHeroReflectionSilhouette(xSample, z);
-        const inSilhouette =
-          smoothstep(-22, 46, profileH - reflElev) * smoothstep(-735, -595, z);
-        const reflFade = 1 - smoothstep(50, 390, z);
-
-        if (inSilhouette > 0.001 && reflFade > 0.001) {
-          const mtnHeightNorm = smoothstep(0, 295, Math.min(reflElev, Math.max(0, profileH)));
-          const hLeft = evalHeroReflectionSilhouette(xSample - 18, z);
-          const hRight = evalHeroReflectionSilhouette(xSample + 18, z);
-          const eastSlope = saturate(0.5 + (hLeft - hRight) / 52);
-          const eastAzimuth = smoothstep(-140, 120, xSample);
-          const eastFace = (eastSlope * 0.52 + eastAzimuth * 0.48) * 0.65 + 0.35;
-
-          const mtnLift = saturate(mtnHeightNorm * (0.38 + 0.62 * eastFace));
-          const mtnR = mix(22, 82, mtnLift);
-          const mtnG = mix(48, 128, mtnLift);
-          const mtnB = mix(92, 192, mtnLift);
-          const mtnAlpha = inSilhouette * reflFade * 0.76;
-
-          r = mix(r, mtnR, mtnAlpha);
-          g = mix(g, mtnG, mtnAlpha);
-          b = mix(b, mtnB, mtnAlpha);
-        }
-
-        // 3. Velvety Diffuse Lunar Reflection Column aligned to real moon azimuth (+X, -Z)
-        const moonCenterX = 165 + (z + 320) * 0.34;
-        const sigmaX = mix(145, 290, smoothstep(-350, 750, z));
-        const moonDx = (x - moonCenterX) / sigmaX;
-        const moonHalo = Math.exp(-(moonDx * moonDx));
-        const moonAxisCore =
-          Math.exp(-(moonDx * moonDx) * 2.5) * (1 - smoothstep(-80, 180, z));
-        const moonZAtten =
-          (1 - 0.58 * smoothstep(60, 680, z)) * smoothstep(-1020, -680, z);
-
-        const haloMix = moonHalo * moonZAtten * 0.48;
-        const coreMix = moonAxisCore * moonZAtten * 0.42;
-        r = mix(r, 34, haloMix);
-        g = mix(g, 76, haloMix);
-        b = mix(b, 134, haloMix);
-        r = mix(r, 74, coreMix);
-        g = mix(g, 132, coreMix);
-        b = mix(b, 198, coreMix);
-
-        // 4. Soft Coastal Shadow along rocky shores & pine islands
-        const shoreFactor = Math.pow(hC.waterMask, 0.75);
-        const shoreShade = 0.38 + 0.62 * shoreFactor;
-        r *= shoreShade;
-        g *= shoreShade;
-        b *= shoreShade;
-
-        bytes[o] = clamp(Math.round(r), 0, 255);
-        bytes[o + 1] = clamp(Math.round(g), 0, 255);
-        bytes[o + 2] = clamp(Math.round(b), 0, 255);
-        bytes[o + 3] = 255;
-      }
-    }
-  }
-
-  const lakeTexture = createRGBA2DTexture(bytes, size, size, {
-    srgb: true,
-    mipmaps: true,
-    flipY: true
-  });
-
-  // D. 512x512 Low-Frequency Silky Swell Water Normal Map (Broad Waves Only, Zero Grain)
-  const wnSize = 512;
-  const wnBytes = new Uint8Array(wnSize * wnSize * 4);
-  const eps = 1 / wnSize;
-  const evalWaterWaveH = (uu, vv) =>
-    periodicFbm2(uu, vv, 3, 3, 9967) * 0.75 +
-    periodicFbm2(uu, vv, 6, 2, 9973) * 0.25;
-
-  for (let py = 0; py < wnSize; py++) {
-    const v = py / wnSize;
-    for (let px = 0; px < wnSize; px++) {
-      const u = px / wnSize;
-      const h0 = evalWaterWaveH(u, v);
-      const hU = evalWaterWaveH((u + eps) % 1, v);
-      const hV = evalWaterWaveH(u, (v + eps) % 1);
-      const dx = ((hU - h0) / eps) * 0.024;
-      const dy = ((hV - h0) / eps) * 0.024;
-      const inv = 1 / Math.hypot(-dx, -dy, 1);
-      const o = (py * wnSize + px) * 4;
-      wnBytes[o] = clamp(Math.round(((-dx * inv) * 0.5 + 0.5) * 255), 0, 255);
-      wnBytes[o + 1] = clamp(Math.round(((-dy * inv) * 0.5 + 0.5) * 255), 0, 255);
-      wnBytes[o + 2] = clamp(Math.round((inv * 0.5 + 0.5) * 255), 0, 255);
-      wnBytes[o + 3] = 255;
-    }
-  }
-  const waterNormalTexture = createRGBA2DTexture(wnBytes, wnSize, wnSize, {
-    repeat: true,
-    mipmaps: true
-  });
 
   return {
-    waterGeometry,
-    landGeometry,
-    lakeTexture,
-    waterNormalTexture
+    step(deadline) {
+      if (result) return true;
+
+      if (phase === 0) {
+        // A. SC_03_WATER at y = -35 covering z in [-1150, +1180]
+        const wSegX = 160;
+        const wSegZ = 148;
+        const wCols = wSegX + 1;
+        const wRows = wSegZ + 1;
+        const wCount = wCols * wRows;
+
+        const wPos = new Float32Array(wCount * 3);
+        const wNor = new Float32Array(wCount * 3);
+        const wUv = new Float32Array(wCount * 2);
+        const wMask = new Float32Array(wCount);
+
+        for (let iz = 0; iz < wRows; iz++) {
+          const vz = iz / wSegZ;
+          const z = mix(minZ, maxZ, vz);
+          const uvV = mix(0.98, 0.02, vz);
+          const rowOff = iz * wCols;
+          for (let ix = 0; ix < wCols; ix++) {
+            const ux = ix / wSegX;
+            const x = mix(minX, maxX, ux);
+            const idx = rowOff + ix;
+            evalScene3LandHeightInto(x, z);
+
+            wPos[idx * 3] = x;
+            wPos[idx * 3 + 1] = -35.0;
+            wPos[idx * 3 + 2] = z;
+
+            wNor[idx * 3] = 0;
+            wNor[idx * 3 + 1] = 1;
+            wNor[idx * 3 + 2] = 0;
+
+            wUv[idx * 2] = ux;
+            wUv[idx * 2 + 1] = uvV;
+            wMask[idx] = _s3WaterMask;
+          }
+        }
+
+        const wIdx = new Uint32Array(wSegX * wSegZ * 6);
+        let wPtr = 0;
+        for (let iz = 0; iz < wSegZ; iz++) {
+          const rowOff = iz * wCols;
+          for (let ix = 0; ix < wSegX; ix++) {
+            const a = rowOff + ix;
+            const b = a + 1;
+            const c = a + wCols;
+            const d = c + 1;
+            wIdx[wPtr++] = a;
+            wIdx[wPtr++] = c;
+            wIdx[wPtr++] = b;
+            wIdx[wPtr++] = b;
+            wIdx[wPtr++] = c;
+            wIdx[wPtr++] = d;
+          }
+        }
+
+        waterGeometry = new BufferGeometry();
+        waterGeometry.setAttribute('position', new BufferAttribute(wPos, 3));
+        waterGeometry.setAttribute('normal', new BufferAttribute(wNor, 3));
+        waterGeometry.setAttribute('uv', new BufferAttribute(wUv, 2));
+        waterGeometry.setAttribute('mask', new BufferAttribute(wMask, 1));
+        waterGeometry.setIndex(new BufferAttribute(wIdx, 1));
+        waterGeometry.computeBoundingSphere();
+
+        // B. SC_03_LAND Rocky Shores, Promontories & Islands
+        const lSegX = 128;
+        const lSegZ = 96;
+        const lCols = lSegX + 1;
+        const lRows = lSegZ + 1;
+        const lCount = lCols * lRows;
+        const lPos = new Float32Array(lCount * 3);
+        const lNor = new Float32Array(lCount * 3);
+        const lUv = new Float32Array(lCount * 2);
+
+        for (let iz = 0; iz < lRows; iz++) {
+          const vz = iz / lSegZ;
+          const z = mix(minZ, maxZ, vz);
+          const uvV = mix(0.98, 0.02, vz);
+          const rowOff = iz * lCols;
+          for (let ix = 0; ix < lCols; ix++) {
+            const ux = ix / lSegX;
+            const x = mix(minX, maxX, ux);
+            const idx = rowOff + ix;
+            evalScene3LandHeightInto(x, z);
+            lPos[idx * 3] = x;
+            lPos[idx * 3 + 1] = _s3Y;
+            lPos[idx * 3 + 2] = z;
+            lUv[idx * 2] = ux;
+            lUv[idx * 2 + 1] = uvV;
+          }
+        }
+
+        const inv2StepX = lSegX / (2 * spanX);
+        const inv2StepZ = lSegZ / (2 * spanZ);
+        for (let iz = 0; iz < lRows; iz++) {
+          const iz0 = iz > 0 ? iz - 1 : 0;
+          const iz1 = iz < lSegZ ? iz + 1 : lSegZ;
+          const rowOff = iz * lCols;
+          const row0 = iz0 * lCols;
+          const row1 = iz1 * lCols;
+          for (let ix = 0; ix < lCols; ix++) {
+            const ix0 = ix > 0 ? ix - 1 : 0;
+            const ix1 = ix < lSegX ? ix + 1 : lSegX;
+            const idx = rowOff + ix;
+            const yL = lPos[(rowOff + ix0) * 3 + 1];
+            const yR = lPos[(rowOff + ix1) * 3 + 1];
+            const yU = lPos[(row0 + ix) * 3 + 1];
+            const yD = lPos[(row1 + ix) * 3 + 1];
+            const dx = (yR - yL) * inv2StepX;
+            const dz = (yD - yU) * inv2StepZ;
+            const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+            lNor[idx * 3] = -dx * inv;
+            lNor[idx * 3 + 1] = inv;
+            lNor[idx * 3 + 2] = -dz * inv;
+          }
+        }
+
+        const landIndices = [];
+        for (let iz = 0; iz < lSegZ; iz++) {
+          const rowOff = iz * lCols;
+          for (let ix = 0; ix < lSegX; ix++) {
+            const a = rowOff + ix;
+            const b = a + 1;
+            const c = a + lCols;
+            const d = c + 1;
+            if (
+              lPos[a * 3 + 1] > -38.5 ||
+              lPos[b * 3 + 1] > -38.5 ||
+              lPos[c * 3 + 1] > -38.5 ||
+              lPos[d * 3 + 1] > -38.5
+            ) {
+              landIndices.push(a, c, b, b, c, d);
+            }
+          }
+        }
+
+        landGeometry = new BufferGeometry();
+        landGeometry.setAttribute('position', new BufferAttribute(lPos, 3));
+        landGeometry.setAttribute('normal', new BufferAttribute(lNor, 3));
+        landGeometry.setAttribute('uv', new BufferAttribute(lUv, 2));
+        landGeometry.setIndex(new BufferAttribute(new Uint16Array(landIndices), 1));
+        landGeometry.computeBoundingSphere();
+
+        phase = 1;
+        cursor = 0;
+        if (deadline && performance.now() >= deadline) return false;
+      }
+
+      if (phase === 1) {
+        // Precompute coarse 513x513 land heightfield (early-out over open mirror water!)
+        const invC = 1 / (coarseN - 1);
+        while (cursor < coarseN) {
+          const gyEnd = Math.min(coarseN, cursor + 32);
+          for (let gy = cursor; gy < gyEnd; gy++) {
+            const shaderV = 1 - gy * invC;
+            const vz = saturate((0.98 - shaderV) / 0.96);
+            const z = minZ + spanZ * vz;
+            const rowOff = gy * coarseN;
+            for (let gx = 0; gx < coarseN; gx++) {
+              const x = minX + spanX * (gx * invC);
+              evalScene3LandHeightInto(x, z);
+              coarseY[rowOff + gx] = _s3Y;
+              coarseWMask[rowOff + gx] = _s3WaterMask;
+            }
+          }
+          cursor = gyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+
+        // Precompute 257x257 ultra-low-frequency abyssal lake FBM (freq 0.0022)
+        const invA = 1 / (abysN - 1);
+        for (let gy = 0; gy < abysN; gy++) {
+          const shaderV = 1 - gy * invA;
+          const vz = saturate((0.98 - shaderV) / 0.96);
+          const z = minZ + spanZ * vz;
+          const zFbm = z * 0.0022;
+          const rowOff = gy * abysN;
+          for (let gx = 0; gx < abysN; gx++) {
+            const x = minX + spanX * (gx * invA);
+            abysGrid[rowOff + gx] = saturate(fbm2(x * 0.0022, zFbm, 3, 9949) * 0.85 + 0.5);
+          }
+        }
+
+        phase = 2;
+        cursor = 0;
+        if (deadline && performance.now() >= deadline) return false;
+      }
+
+      if (phase === 2) {
+        // C. 1024x1024 Deep Nocturnal Mirror Lake & Moonlit Rocky Shore Texture
+        const invSize = 1 / (size - 1);
+        const scaleC = (coarseN - 1) * invSize;
+        const scaleA = (abysN - 1) * invSize;
+        const cStepX = spanX / (coarseN - 1);
+        const cStepZ = spanZ / (0.96 * (coarseN - 1));
+        const invCStepX2 = 1 / (2 * cStepX);
+        const invCStepX1 = 1 / cStepX;
+
+        while (cursor < size) {
+          const pyEnd = Math.min(size, cursor + 32);
+          for (let py = cursor; py < pyEnd; py++) {
+            const shaderV = 1 - py * invSize;
+            const vz = saturate((0.98 - shaderV) / 0.96);
+            const z = minZ + spanZ * vz;
+            const outRow = py * size;
+
+            const fyC = py * scaleC;
+            const gy0 = fyC | 0;
+            const gy1 = gy0 + 1 < coarseN ? gy0 + 1 : gy0;
+            const tyC = fyC - gy0;
+            const gyPrev = gy0 > 0 ? gy0 - 1 : 0;
+            const gyNext = gy0 + 1 < coarseN ? gy0 + 1 : coarseN - 1;
+            const invCStepZ = 1 / ((gyNext - gyPrev) * cStepZ || cStepZ);
+            const cRow0 = gy0 * coarseN;
+            const cRow1 = gy1 * coarseN;
+            const cRowPrev = gyPrev * coarseN;
+            const cRowNext = gyNext * coarseN;
+
+            const fyA = py * scaleA;
+            const ay0 = fyA | 0;
+            const ay1 = ay0 + 1 < abysN ? ay0 + 1 : ay0;
+            const tyA = fyA - ay0;
+            const aRow0 = ay0 * abysN;
+            const aRow1 = ay1 * abysN;
+
+            // Row-constant lake & reflection parameters
+            const horizonGrad = smoothstep(520, -720, z);
+            const hGradR = horizonGrad * 3;
+            const hGradG = horizonGrad * 7;
+            const hGradB = horizonGrad * 14;
+            const dzMirror = z + 690 > 0 ? z + 690 : 0;
+            const invMirrorScale = 1 / (1 + dzMirror * 0.00028);
+            const reflElev = dzMirror * 0.34;
+            const silZMask = smoothstep(-735, -595, z);
+            const reflFade = 1 - smoothstep(50, 390, z);
+            const canReflect = silZMask > 0.001 && reflFade > 0.001;
+
+            const moonCenterX = 165 + (z + 320) * 0.34;
+            const invSigmaX = 1 / mix(145, 290, smoothstep(-350, 750, z));
+            const moonCoreZ = 1 - smoothstep(-80, 180, z);
+            const moonZAtten = (1 - 0.58 * smoothstep(60, 680, z)) * smoothstep(-1020, -680, z);
+            const zStrata = z * 0.03;
+
+            for (let px = 0; px < size; px++) {
+              const x = minX + spanX * (px * invSize);
+              const fxC = px * scaleC;
+              const gx0 = fxC | 0;
+              const gx1 = gx0 + 1 < coarseN ? gx0 + 1 : gx0;
+              const txC = fxC - gx0;
+
+              const i00 = cRow0 + gx0;
+              const i10 = cRow0 + gx1;
+              const i01 = cRow1 + gx0;
+              const i11 = cRow1 + gx1;
+
+              const y0 = coarseY[i00] + (coarseY[i10] - coarseY[i00]) * txC;
+              const y1 = coarseY[i01] + (coarseY[i11] - coarseY[i01]) * txC;
+              const hy = y0 + (y1 - y0) * tyC;
+
+              const o = (outRow + px) << 2;
+
+              if (hy > -35.2) {
+                const gxPrev = gx0 > 0 ? gx0 - 1 : 0;
+                const gxNext = gx0 + 1 < coarseN ? gx0 + 1 : coarseN - 1;
+                const dx = (coarseY[cRow0 + gxNext] - coarseY[cRow0 + gxPrev]) * (gxNext - gxPrev === 2 ? invCStepX2 : invCStepX1);
+                const dz = (coarseY[cRowNext + gx0] - coarseY[cRowPrev + gx0]) * invCStepZ;
+                const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+                const ndl = saturate((-dx * lx + ly - dz * lz) * inv);
+                const strata = ridged2(x * 0.03, zStrata, 3, 9851);
+                const wetEdge = 1 - smoothstep(-35.2, -29.0, hy);
+
+                const rockT = Math.pow(ndl, 1.2) * (0.5 + 0.5 * strata);
+                let r = 9 + 109 * rockT;
+                let g = 16 + 138 * rockT;
+                let b = 32 + 174 * rockT;
+
+                if (wetEdge > 0.001) {
+                  const wMix = wetEdge * 0.55;
+                  r += (18 - r) * wMix;
+                  g += (62 - g) * wMix;
+                  b += (96 - b) * wMix;
+                }
+
+                const cr = (r + 0.5) | 0;
+                const cg = (g + 0.5) | 0;
+                const cb = (b + 0.5) | 0;
+                bytes[o] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+                bytes[o + 1] = cg < 0 ? 0 : cg > 255 ? 255 : cg;
+                bytes[o + 2] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+                bytes[o + 3] = 255;
+              } else {
+                const fxA = px * scaleA;
+                const ax0 = fxA | 0;
+                const ax1 = ax0 + 1 < abysN ? ax0 + 1 : ax0;
+                const txA = fxA - ax0;
+                const a0 = abysGrid[aRow0 + ax0] + (abysGrid[aRow0 + ax1] - abysGrid[aRow0 + ax0]) * txA;
+                const a1 = abysGrid[aRow1 + ax0] + (abysGrid[aRow1 + ax1] - abysGrid[aRow1 + ax0]) * txA;
+                const abyssalFbm = a0 + (a1 - a0) * tyA;
+
+                const baseMix = saturate(abyssalFbm * 0.58 + horizonGrad * 0.42);
+                let r = 4 + 7 * baseMix + hGradR;
+                let g = 11 + 21 * baseMix + hGradG;
+                let b = 26 + 38 * baseMix + hGradB;
+
+                if (canReflect) {
+                  const xSample = x * invMirrorScale;
+                  if (xSample > -610 && xSample < 870) {
+                    const profileH = evalHeroReflectionSilhouette(xSample, z);
+                    const inSilhouette = smoothstep(-22, 46, profileH - reflElev) * silZMask;
+                    if (inSilhouette > 0.001) {
+                      const mtnHeightNorm = smoothstep(0, 295, Math.min(reflElev, profileH > 0 ? profileH : 0));
+                      const hLeft = evalHeroReflectionSilhouette(xSample - 18, z);
+                      const hRight = evalHeroReflectionSilhouette(xSample + 18, z);
+                      const eastSlope = saturate(0.5 + (hLeft - hRight) * (1 / 52));
+                      const eastAzimuth = smoothstep(-140, 120, xSample);
+                      const eastFace = (eastSlope * 0.52 + eastAzimuth * 0.48) * 0.65 + 0.35;
+
+                      const mtnLift = saturate(mtnHeightNorm * (0.38 + 0.62 * eastFace));
+                      const mtnAlpha = inSilhouette * reflFade * 0.76;
+                      r += (22 + 60 * mtnLift - r) * mtnAlpha;
+                      g += (48 + 80 * mtnLift - g) * mtnAlpha;
+                      b += (92 + 100 * mtnLift - b) * mtnAlpha;
+                    }
+                  }
+                }
+
+                if (moonZAtten > 0.001) {
+                  const moonDx = (x - moonCenterX) * invSigmaX;
+                  const mDx2 = moonDx * moonDx;
+                  if (mDx2 < 12) {
+                    const moonHalo = Math.exp(-mDx2);
+                    const haloMix = moonHalo * moonZAtten * 0.48;
+                    r += (34 - r) * haloMix;
+                    g += (76 - g) * haloMix;
+                    b += (134 - b) * haloMix;
+
+                    if (moonCoreZ > 0.001) {
+                      const coreMix = Math.exp(-mDx2 * 2.5) * moonCoreZ * moonZAtten * 0.42;
+                      r += (74 - r) * coreMix;
+                      g += (132 - g) * coreMix;
+                      b += (198 - b) * coreMix;
+                    }
+                  }
+                }
+
+                const wm0 = coarseWMask[i00] + (coarseWMask[i10] - coarseWMask[i00]) * txC;
+                const wm1 = coarseWMask[i01] + (coarseWMask[i11] - coarseWMask[i01]) * txC;
+                const waterMask = wm0 + (wm1 - wm0) * tyC;
+                const shoreShade = waterMask >= 0.999 ? 1.0 : 0.38 + 0.62 * Math.pow(waterMask, 0.75);
+                const cr = (r * shoreShade + 0.5) | 0;
+                const cg = (g * shoreShade + 0.5) | 0;
+                const cb = (b * shoreShade + 0.5) | 0;
+                bytes[o] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+                bytes[o + 1] = cg < 0 ? 0 : cg > 255 ? 255 : cg;
+                bytes[o + 2] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+                bytes[o + 3] = 255;
+              }
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+
+        lakeTexture = createRGBA2DTexture(bytes, size, size, {
+          srgb: true,
+          mipmaps: true,
+          flipY: true
+        });
+        phase = 3;
+        cursor = 0;
+        if (deadline && performance.now() >= deadline) return false;
+      }
+
+      if (phase === 3) {
+        // D. 512x512 Low-Frequency Silky Swell Water Normal Map (single-pass 3x faster, bit-exact)
+        const invWn = 1 / wnSize;
+        while (cursor < wnSize) {
+          const pyEnd = Math.min(wnSize, cursor + 64);
+          for (let py = cursor; py < pyEnd; py++) {
+            const v = py * invWn;
+            const rowOff = py * wnSize;
+            for (let px = 0; px < wnSize; px++) {
+              const u = px * invWn;
+              wnHeight[rowOff + px] =
+                periodicFbm2(u, v, 3, 3, 9967) * 0.75 +
+                periodicFbm2(u, v, 6, 2, 9973) * 0.25;
+            }
+          }
+          cursor = pyEnd;
+          if (deadline && performance.now() >= deadline) return false;
+        }
+
+        const mask = wnSize - 1;
+        const gradScale = wnSize * 0.024;
+        for (let py = 0; py < wnSize; py++) {
+          const rowOff = py * wnSize;
+          const rowNext = ((py + 1) & mask) * wnSize;
+          for (let px = 0; px < wnSize; px++) {
+            const h0 = wnHeight[rowOff + px];
+            const hU = wnHeight[rowOff + ((px + 1) & mask)];
+            const hV = wnHeight[rowNext + px];
+            const dx = (hU - h0) * gradScale;
+            const dy = (hV - h0) * gradScale;
+            const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+            const o = (rowOff + px) << 2;
+            wnBytes[o] = clamp(Math.round(((-dx * inv) * 0.5 + 0.5) * 255), 0, 255);
+            wnBytes[o + 1] = clamp(Math.round(((-dy * inv) * 0.5 + 0.5) * 255), 0, 255);
+            wnBytes[o + 2] = clamp(Math.round((inv * 0.5 + 0.5) * 255), 0, 255);
+            wnBytes[o + 3] = 255;
+          }
+        }
+        const waterNormalTexture = createRGBA2DTexture(wnBytes, wnSize, wnSize, {
+          repeat: true,
+          mipmaps: true
+        });
+
+        result = {
+          waterGeometry,
+          landGeometry,
+          lakeTexture,
+          waterNormalTexture
+        };
+        return true;
+      }
+
+      return true;
+    },
+    getResult() {
+      return result;
+    }
   };
+}
+
+function buildScene3Assets() {
+  const stepper = createScene3AssetsStepper();
+  stepper.step(0);
+  return stepper.getResult();
 }
 
 function buildCloudTextures() {
   const size = 256;
+  const invSize = 1 / (size - 1);
   const seeds = [10103, 10211, 10331];
   return seeds.map((seed, idx) => {
     const data = new Uint8Array(size * size * 4);
     const stretchX = idx === 1 ? 1.28 : 1.1;
     const stretchY = idx === 2 ? 1.35 : 1.55;
+    const offX = idx * 3.1;
+    const offY = -idx * 1.9;
+    const billowSeed = seed + 71;
     for (let py = 0; py < size; py++) {
-      const ny = ((py / (size - 1)) * 2 - 1) * stretchY;
+      const ny = (py * invSize * 2 - 1) * stretchY;
+      const ny2 = ny * ny;
+      if (ny2 >= 1.0) continue; // Exact early-out: radial === 0 outside unit ellipse
+      const rowOff = py * size;
+      const fbmY = ny * 2.4 + offY;
+      const billowY = ny * 3.1;
       for (let px = 0; px < size; px++) {
-        const nx = ((px / (size - 1)) * 2 - 1) * stretchX;
-        const r2 = nx * nx + ny * ny;
-        const radial = Math.pow(saturate(1 - Math.sqrt(r2)), 1.75);
-        const fbm = fbm2(nx * 2.4 + idx * 3.1, ny * 2.4 - idx * 1.9, 5, seed) * 0.5 + 0.5;
-        const billow = ridged2(nx * 3.1, ny * 3.1, 3, seed + 71);
+        const nx = (px * invSize * 2 - 1) * stretchX;
+        const r2 = nx * nx + ny2;
+        if (r2 >= 1.0) continue;
+        const radial = Math.pow(1 - Math.sqrt(r2), 1.75);
+        const fbm = fbm2(nx * 2.4 + offX, fbmY, 5, seed) * 0.5 + 0.5;
+        const billow = ridged2(nx * 3.1, billowY, 3, billowSeed);
         const density = saturate(radial * (fbm * 0.85 + billow * 0.45) * 1.35);
         const val = clamp(Math.round(smoothstep(0.06, 0.88, density) * 255), 0, 255);
-        const o = (py * size + px) * 4;
+        const o = (rowOff + px) << 2;
         data[o] = val;
         data[o + 1] = val;
         data[o + 2] = val;
@@ -3631,15 +4639,22 @@ const _treeQuatYaw = new Quaternion();
 const _treeQuat = new Quaternion();
 const _treeMat = new Matrix4();
 
-function sampleTerrainNormal(heightFn, x, z, eps = 2.5) {
-  const yL = heightFn(x - eps, z).y;
-  const yR = heightFn(x + eps, z).y;
-  const yU = heightFn(x, z - eps).y;
-  const yD = heightFn(x, z + eps).y;
-  const dx = (yR - yL) / (2 * eps);
-  const dz = (yD - yU) / (2 * eps);
-  const inv = 1 / Math.hypot(-dx, 1, -dz);
-  return { nx: -dx * inv, ny: inv, nz: -dz * inv };
+let _tnNx = 0;
+let _tnNy = 1;
+let _tnNz = 0;
+
+function sampleTerrainNormalYInto(yFn, x, z, eps = 2.5) {
+  const yL = yFn(x - eps, z);
+  const yR = yFn(x + eps, z);
+  const yU = yFn(x, z - eps);
+  const yD = yFn(x, z + eps);
+  const inv2Eps = 1 / (2 * eps);
+  const dx = (yR - yL) * inv2Eps;
+  const dz = (yD - yU) * inv2Eps;
+  const inv = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+  _tnNx = -dx * inv;
+  _tnNy = inv;
+  _tnNz = -dz * inv;
 }
 
 function pushTreeInstanceMatrix(bucketList, x, y, z, nx, ny, nz, yaw, scale, heightVariance = 1.0, sinkY = 0.5) {
@@ -3687,23 +4702,49 @@ const SCENE1_FLIGHT_WAYPOINTS = [
   [168, -2390]
 ];
 
-function minLateralDistToCameraFlight(x, z) {
-  let minDist = Infinity;
-  for (let i = 0; i < SCENE1_FLIGHT_WAYPOINTS.length - 1; i++) {
-    const ax = SCENE1_FLIGHT_WAYPOINTS[i][0];
-    const az = SCENE1_FLIGHT_WAYPOINTS[i][1];
-    const bx = SCENE1_FLIGHT_WAYPOINTS[i + 1][0];
-    const bz = SCENE1_FLIGHT_WAYPOINTS[i + 1][1];
-    const vx = bx - ax;
-    const vz = bz - az;
-    const lenSq = vx * vx + vz * vz || 1;
-    const t = saturate(((x - ax) * vx + (z - az) * vz) / lenSq);
-    const cx = ax + vx * t;
-    const cz = az + vz * t;
-    const d = Math.hypot(x - cx, z - cz);
-    if (d < minDist) minDist = d;
+const _flightSegCount = SCENE1_FLIGHT_WAYPOINTS.length - 1;
+const _flightAX = new Float64Array(_flightSegCount);
+const _flightAZ = new Float64Array(_flightSegCount);
+const _flightVX = new Float64Array(_flightSegCount);
+const _flightVZ = new Float64Array(_flightSegCount);
+const _flightInvLenSq = new Float64Array(_flightSegCount);
+for (let i = 0; i < _flightSegCount; i++) {
+  const ax = SCENE1_FLIGHT_WAYPOINTS[i][0];
+  const az = SCENE1_FLIGHT_WAYPOINTS[i][1];
+  const vx = SCENE1_FLIGHT_WAYPOINTS[i + 1][0] - ax;
+  const vz = SCENE1_FLIGHT_WAYPOINTS[i + 1][1] - az;
+  _flightAX[i] = ax;
+  _flightAZ[i] = az;
+  _flightVX[i] = vx;
+  _flightVZ[i] = vz;
+  _flightInvLenSq[i] = 1 / (vx * vx + vz * vz || 1);
+}
+
+function minLateralDistSqToCameraFlight(x, z) {
+  let minDistSq = Infinity;
+  for (let i = 0; i < _flightSegCount; i++) {
+    const ax = _flightAX[i];
+    const az = _flightAZ[i];
+    const vx = _flightVX[i];
+    const vz = _flightVZ[i];
+    const rawT = ((x - ax) * vx + (z - az) * vz) * _flightInvLenSq[i];
+    const t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT;
+    const dx = x - (ax + vx * t);
+    const dz = z - (az + vz * t);
+    const dSq = dx * dx + dz * dz;
+    if (dSq < minDistSq) minDistSq = dSq;
   }
-  return minDist;
+  return minDistSq;
+}
+
+function evalScene2YOnly(x, z) {
+  evalScene2HeightInto(x, z);
+  return _s2Y;
+}
+
+function evalScene3YOnly(x, z) {
+  evalScene3LandHeightInto(x, z);
+  return _s3Y;
 }
 
 function buildScene1TreeMatrices() {
@@ -3711,50 +4752,48 @@ function buildScene1TreeMatrices() {
   const rand = mulberry32(303030);
   let planted = 0;
   let attempts = 0;
-
-  const evalScene1Surface = (px, pz) => ({
-    y: evalScene1CompositeY(px, pz)
-  });
+  const minFlightDistSq = 56 * 56;
 
   while (planted < 680 && attempts < 24000) {
     attempts++;
     const side = attempts % 2 === 0 ? -1 : 1;
     const z = mix(-1120, 140, rand());
-    const rv = sampleRavineByZ(z);
-    const x = rv.x - 15 + side * (88 + Math.pow(rand(), 1.28) * 520);
+    sampleRavineInto(z);
+    const rvX = _rvX;
+    const x = rvX - 15 + side * (88 + Math.pow(rand(), 1.28) * 520);
     if (x < -660 || x > 760) continue;
 
     // Keep trees cleanly outside the Light Beam tube & >= 56m from the curved CatmullRom camera flight
-    if (Math.abs(x - rv.x) < 34) continue;
-    if (minLateralDistToCameraFlight(x, z) < 56) continue;
+    if (Math.abs(x - rvX) < 34) continue;
+    if (minLateralDistSqToCameraFlight(x, z) < minFlightDistSq) continue;
 
-    const h = evalScene1Surface(x, z);
-    if (h.y < -242 || h.y > 95) continue;
+    const hy = evalScene1CompositeY(x, z);
+    if (hy < -242 || hy > 95) continue;
 
     const forestDensity = fbm2(x * 0.012, z * 0.012, 3, 2441) * 0.5 + 0.5;
     if (forestDensity < 0.24) continue;
 
-    const nrm = sampleTerrainNormal(evalScene1Surface, x, z, 2.5);
-    if (nrm.ny < 0.52) continue;
+    sampleTerrainNormalYInto(evalScene1CompositeY, x, z, 2.5);
+    if (_tnNy < 0.52) continue;
 
     const clampedScale = clamp(mix(1.85, 3.6, Math.pow(rand(), 0.7)), 1.85, 3.6);
 
     // Exact 3D sightline cone from Hero camera (0, 58, 240) across all letters N-O-C-T-I-S across the entire depth range
-    const treeTopY = h.y + clampedScale * 17.0;
+    const treeTopY = hy + clampedScale * 17.0;
     const projScale = 310 / Math.max(25, 240 - z);
     const projX = x * projScale;
     const projTopY = 58 + (treeTopY - 58) * projScale;
-    const projBaseY = 58 + (h.y - 2 - 58) * projScale;
+    const projBaseY = 58 + (hy - 2 - 58) * projScale;
     if (Math.abs(projX) < 126 && projTopY > 50 && projBaseY < 98) continue;
 
-    const sinkY = 0.75 + (1 - nrm.ny) * 2.4;
+    const sinkY = 0.75 + (1 - _tnNy) * 2.4;
     const heightVar = 0.94 + rand() * 0.14;
     const yaw = rand() * Math.PI * 2;
 
     // Species distribution: 46% AlpineSpruce, 29% GnarledPine, 25% SanctuaryCedar
     const spRoll = rand();
     const speciesIdx = spRoll < 0.46 ? 0 : spRoll < 0.75 ? 1 : 2;
-    pushTreeInstanceMatrix(buckets[speciesIdx], x, h.y, z, nrm.nx, nrm.ny, nrm.nz, yaw, clampedScale, heightVar, sinkY);
+    pushTreeInstanceMatrix(buckets[speciesIdx], x, hy, z, _tnNx, _tnNy, _tnNz, yaw, clampedScale, heightVar, sinkY);
     planted++;
   }
 
@@ -3776,14 +4815,15 @@ function buildScene2TreeMatrices() {
       tries++;
       const px = mix(xMin + 8, xMax - 8, rand());
       const pz = mix(-116, 116, rand());
-      const h = evalScene2Height(px, pz);
-      if (h.channel > 0.08 || h.dist < 28 || h.canyonTerrace < 0.42) continue;
+      evalScene2HeightInto(px, pz);
+      if (_s2Channel > 0.08 || _s2Dist < 28 || _s2Terrace < 0.42) continue;
 
+      const hy = _s2Y;
       const density = fbm2(px * 0.03, pz * 0.03, 2, 7411) * 0.5 + 0.5;
       if (density < 0.32) continue;
 
-      const nrm = sampleTerrainNormal(evalScene2Height, px, pz, 1.4);
-      if (nrm.ny < 0.72) continue;
+      sampleTerrainNormalYInto(evalScene2YOnly, px, pz, 1.4);
+      if (_tnNy < 0.72) continue;
 
       const scale = mix(1.1, 2.0, Math.pow(rand(), 0.75));
       const heightVar = 0.94 + rand() * 0.12;
@@ -3791,7 +4831,7 @@ function buildScene2TreeMatrices() {
       const spRoll = rand();
       const speciesIdx = spRoll < 0.45 ? 0 : spRoll < 0.74 ? 1 : 2;
 
-      pushTreeInstanceMatrix(buckets[speciesIdx], px, h.y, pz, nrm.nx, nrm.ny, nrm.nz, yaw, scale, heightVar, 1.45);
+      pushTreeInstanceMatrix(buckets[speciesIdx], px, hy, pz, _tnNx, _tnNy, _tnNz, yaw, scale, heightVar, 1.45);
       planted++;
     }
   }
@@ -3810,11 +4850,12 @@ function buildScene3TreeMatrices() {
     const side = attempts % 2 === 0 ? -1 : 1;
     const x = side * (168 + Math.pow(rand(), 0.72) * 880);
     const z = mix(-860, 460, rand());
-    const h = evalScene3LandHeight(x, z);
-    if (h.y < -33.2) continue;
+    evalScene3LandHeightInto(x, z);
+    if (_s3Y < -33.2) continue;
+    const hy = _s3Y;
 
-    const nrm = sampleTerrainNormal(evalScene3LandHeight, x, z, 3.0);
-    if (nrm.ny < 0.72) continue;
+    sampleTerrainNormalYInto(evalScene3YOnly, x, z, 3.0);
+    if (_tnNy < 0.72) continue;
 
     const scale = mix(1.6, 3.2, Math.pow(rand(), 0.68));
     const heightVar = 0.94 + rand() * 0.14;
@@ -3822,7 +4863,7 @@ function buildScene3TreeMatrices() {
     const spRoll = rand();
     const speciesIdx = spRoll < 0.44 ? 0 : spRoll < 0.72 ? 1 : 2;
 
-    pushTreeInstanceMatrix(buckets[speciesIdx], x, h.y, z, nrm.nx, nrm.ny, nrm.nz, yaw, scale, heightVar);
+    pushTreeInstanceMatrix(buckets[speciesIdx], x, hy, z, _tnNx, _tnNy, _tnNz, yaw, scale, heightVar);
     planted++;
   }
 
@@ -3859,14 +4900,28 @@ function normalizeGlbTreeGeometry(srcGeom) {
 }
 
 // ============================================================================
-// Singleton ProceduralAssets Manager (Lazy Cached + GLB & Loader Queue Integration)
+// Singleton ProceduralAssets Manager (Lazy Cached + Frame-Budgeted Cooperative Scheduler)
 // ============================================================================
+const PROCEDURAL_FRAME_BUDGET_MS = 8;
+
+const _CHUNKED_STEPPER_FACTORIES = {
+  heroMountainTex: createHeroMountainTextureStepper,
+  heroFogTex: createHeroFogTextureStepper,
+  mountainRidgeTex: createMountainRidgeTextureStepper,
+  scene2Assets: createScene2AssetsStepper,
+  scene3Assets: createScene3AssetsStepper
+};
+
 class ProceduralAssets {
   constructor() {
     this._cache = Object.create(null);
     this._glbAssets = null;
     this._glbEnqueued = false;
     this._glbCallbacks = [];
+    this._taskQueue = [];
+    this._taskCursor = 0;
+    this._isDraining = false;
+    this._activeTask = null;
   }
 
   _getOrBuild(key, builderFn) {
@@ -3874,6 +4929,99 @@ class ProceduralAssets {
       this._cache[key] = builderFn();
     }
     return this._cache[key];
+  }
+
+  _scheduleNextSlice() {
+    if (this._isDraining) return;
+    this._isDraining = true;
+
+    const tick = () => {
+      this._isDraining = false;
+      this._drainQueueSlice();
+    };
+
+    if (typeof window !== 'undefined') {
+      if (typeof window.requestAnimationFrame === 'function') {
+        // rAF alinha o trabalho entre frames do Preloader; fallback timer protege abas em background
+        let fired = false;
+        const rafId = window.requestAnimationFrame(() => {
+          if (fired) return;
+          fired = true;
+          window.clearTimeout(fallbackId);
+          tick();
+        });
+        const fallbackId = window.setTimeout(() => {
+          if (fired) return;
+          fired = true;
+          window.cancelAnimationFrame(rafId);
+          tick();
+        }, 50);
+        return;
+      }
+      if (typeof window.setTimeout === 'function') {
+        window.setTimeout(tick, 0);
+        return;
+      }
+    }
+    tick();
+  }
+
+  _drainQueueSlice() {
+    const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function';
+    const isBrowser = typeof window !== 'undefined';
+    const deadline = isBrowser && hasPerf ? performance.now() + PROCEDURAL_FRAME_BUDGET_MS : 0;
+
+    while (this._activeTask || this._taskCursor < this._taskQueue.length) {
+      if (!this._activeTask) {
+        const next = this._taskQueue[this._taskCursor];
+        this._taskQueue[this._taskCursor++] = null;
+        if (!next) continue;
+
+        if (this._cache[next.key]) {
+          next.done(this._cache[next.key]);
+          continue;
+        }
+
+        const stepperFactory = isBrowser ? _CHUNKED_STEPPER_FACTORIES[next.key] : null;
+        if (stepperFactory) {
+          this._activeTask = {
+            key: next.key,
+            stepper: stepperFactory(),
+            done: next.done
+          };
+        } else {
+          const res = this._getOrBuild(next.key, next.builderFn);
+          next.done(res);
+          if (deadline && performance.now() >= deadline) {
+            this._scheduleNextSlice();
+            return;
+          }
+          continue;
+        }
+      }
+
+      // Avanca o builder chunked respeitando estritamente o orcamento do frame
+      const task = this._activeTask;
+      const finished = task.stepper.step(deadline);
+      if (finished) {
+        const res = task.stepper.getResult();
+        this._cache[task.key] = res;
+        this._activeTask = null;
+        task.done(res);
+      }
+
+      if (deadline && performance.now() >= deadline) {
+        if (this._activeTask || this._taskCursor < this._taskQueue.length) {
+          this._scheduleNextSlice();
+        }
+        return;
+      }
+    }
+
+    if (this._taskCursor >= this._taskQueue.length) {
+      this._taskQueue.length = 0;
+      this._taskCursor = 0;
+    }
   }
 
   _extractGlbScene(gltf) {
@@ -3960,11 +5108,15 @@ class ProceduralAssets {
     }
     loader.add(`procedural://${key}`, {
       loadFunc: (_url, done) => {
-        const run = () => done(this._getOrBuild(key, builderFn));
-        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-          window.setTimeout(run, 0);
+        if (this._cache[key]) {
+          done(this._cache[key]);
+          return;
+        }
+        if (typeof window !== 'undefined') {
+          this._taskQueue.push({ key, builderFn, done });
+          this._scheduleNextSlice();
         } else {
-          run();
+          done(this._getOrBuild(key, builderFn));
         }
       },
       onLoad
@@ -4029,7 +5181,7 @@ class ProceduralAssets {
   }
 
   sampleRavineProgressByZ(z) {
-    return sampleRavineByZ(z).u;
+    return sampleRavineProgressByZ(z);
   }
 
   getTrailSplineGeometry() {

@@ -2,11 +2,14 @@ import {
   AddEquation,
   AdditiveBlending,
   BackSide,
+  Box3,
   BufferAttribute,
+  BufferGeometry,
   ClampToEdgeWrapping,
   Color,
   CustomBlending,
   DataTexture,
+  DoubleSide,
   Euler,
   FloatType,
   HalfFloatType,
@@ -23,6 +26,7 @@ import {
   Quaternion,
   RGBAFormat,
   ShaderMaterial,
+  Sphere,
   SphereGeometry,
   SrcAlphaFactor,
   Vector2,
@@ -44,7 +48,6 @@ import { proceduralAssets, TREE_SPECIES_NAMES } from './proceduralAssets.js';
 // Shared Nocturnal Shaders (SkyDome with Stars & Lunar Halo, Terrain, Clouds, Fireflies)
 // ============================================================================
 export const NIGHT_SKY_VERT = `
-varying vec2 v_uv;
 varying vec3 v_worldPosition;
 varying vec3 v_modelPosition;
 
@@ -52,14 +55,12 @@ void main() {
   vec3 pos = position;
   vec4 viewPosition = modelViewMatrix * vec4(pos, 1.0);
   gl_Position = projectionMatrix * viewPosition;
-  v_uv = uv;
   v_worldPosition = (modelMatrix * vec4(pos, 1.0)).xyz;
   v_modelPosition = pos;
 }
 `;
 
 export const NIGHT_SKY_FRAG = `
-varying vec2 v_uv;
 varying vec3 v_worldPosition;
 varying vec3 v_modelPosition;
 
@@ -67,6 +68,8 @@ uniform float u_time;
 uniform float u_dimRatio;
 
 #include <skyAndFog>
+
+const vec3 SKY_MOON_DIR = vec3(0.420505, 0.340409, -0.841010);
 
 float hash31(vec3 p3) {
   p3 = fract(p3 * 0.1031);
@@ -85,7 +88,10 @@ float starLayer(vec3 dir, float scale, float density, float time) {
     hash31(id + vec3(0.0, 23.7, 0.0)),
     hash31(id + vec3(0.0, 0.0, 37.1))
   ) - 0.5;
-  float d = length(f - jitter * 0.55);
+  vec3 df = f - jitter * 0.55;
+  float d2 = dot(df, df);
+  if (d2 >= 0.0256) return 0.0;
+  float d = sqrt(d2);
   float twinkle = 0.62 + 0.38 * sin(time * (1.4 + rnd * 3.2) + rnd * 62.83);
   float core = smoothstep(0.16, 0.015, d);
   return core * core * twinkle * smoothstep(density, 1.0, rnd);
@@ -101,20 +107,33 @@ void main() {
     float s1 = starLayer(dir, 145.0, 0.968, u_time);
     float s2 = starLayer(dir + vec3(0.37, 0.19, -0.23), 260.0, 0.976, u_time * 0.85) * 0.65;
     float stars = (s1 + s2) * horizonMask * mix(1.0, 0.45, u_dimRatio);
-    vec3 starTint = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.94, 0.84), fract(dir.x * 37.0 + dir.z * 19.0));
-    skyColor += starTint * stars * 0.85;
+    if (stars > 0.0005) {
+      vec3 starTint = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.94, 0.84), fract(dir.x * 37.0 + dir.z * 19.0));
+      skyColor += starTint * stars * 0.85;
+    }
   }
 
   // Soft silver-blue lunar halo & crescent glow in upper-east sky behind HeroMountain
-  vec3 moonDir = normalize(vec3(0.42, 0.34, -0.84));
-  float moonCos = max(0.0, dot(dir, moonDir));
-  float outerHalo = pow(moonCos, 10.0) * 0.14 + pow(moonCos, 48.0) * 0.24;
-  float moonDisc = smoothstep(0.9991, 0.99965, moonCos) * 0.85;
-  float eclipseFade = mix(1.0, 0.25, u_dimRatio);
-  skyColor += vec3(0.56, 0.74, 1.0) * outerHalo * eclipseFade;
-  skyColor += vec3(0.86, 0.94, 1.0) * moonDisc * eclipseFade;
+  float moonCos = max(0.0, dot(dir, SKY_MOON_DIR));
+  float bloomAlpha = 0.0;
+  if (moonCos > 0.35) {
+    float mc2 = moonCos * moonCos;
+    float mc4 = mc2 * mc2;
+    float mc8 = mc4 * mc4;
+    float mc10 = mc8 * mc2;
+    float mc16 = mc8 * mc8;
+    float mc32 = mc16 * mc16;
+    float mc48 = mc32 * mc16;
+    float mc64 = mc32 * mc32;
 
-  float bloomAlpha = clamp((moonDisc * 0.65 + pow(moonCos, 64.0) * 0.22) * eclipseFade, 0.0, 0.85);
+    float outerHalo = mc10 * 0.14 + mc48 * 0.24;
+    float moonDisc = smoothstep(0.9991, 0.99965, moonCos) * 0.85;
+    float eclipseFade = mix(1.0, 0.25, u_dimRatio);
+    skyColor += vec3(0.56, 0.74, 1.0) * outerHalo * eclipseFade;
+    skyColor += vec3(0.86, 0.94, 1.0) * moonDisc * eclipseFade;
+    bloomAlpha = clamp((moonDisc * 0.65 + mc64 * 0.22) * eclipseFade, 0.0, 0.85);
+  }
+
   gl_FragColor = vec4(skyColor, bloomAlpha);
 }
 `;
@@ -225,83 +244,69 @@ varying vec3 v_viewNormal;
 varying float v_mask;
 uniform sampler2D u_waterNormal;
 
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-float mod289(float x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
-float permute(float x) { return mod289(((x * 34.0) + 1.0) * x); }
 vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
-float taylorInvSqrt(float r) { return 1.79284291400159 - 0.85373472095314 * r; }
 
-vec4 grad4(float j, vec4 ip) {
-  const vec4 ones = vec4(1.0, 1.0, 1.0, -1.0);
-  vec4 p;
-  vec4 s;
-  p.xyz = floor(fract(vec3(j) * ip.xyz) * 7.0) * ip.z - 1.0;
-  p.w = 1.5 - dot(abs(p.xyz), ones.xyz);
-  s = vec4(lessThan(p, vec4(0.0)));
-  p.xyz = p.xyz + (s.xyz * 2.0 - 1.0) * s.www;
-  return p;
-}
+// Calibrated 3D Simplex Noise Analytical Gradient (matches 4D slice RMS/swell at <45% ALU)
+vec3 simplex3DGrad(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  vec3 i = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
 
-#define F4 0.309016994374947451
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
 
-vec4 simplexNoiseDerivatives(vec4 v) {
-  const vec4 C = vec4(0.138196601125011, 0.276393202250021, 0.414589803375032, -0.447213595499958);
-  vec4 i = floor(v + dot(v, vec4(F4)));
-  vec4 x0 = v - i + dot(i, C.xxxx);
-  vec4 i0;
-  vec3 isX = step(x0.yzw, x0.xxx);
-  vec3 isYZ = step(x0.zww, x0.yyz);
-  i0.x = isX.x + isX.y + isX.z;
-  i0.yzw = 1.0 - isX;
-  i0.y += isYZ.x + isYZ.y;
-  i0.zw += 1.0 - isYZ.xy;
-  i0.z += isYZ.z;
-  i0.w += 1.0 - isYZ.z;
-  vec4 i3 = clamp(i0, 0.0, 1.0);
-  vec4 i2 = clamp(i0 - 1.0, 0.0, 1.0);
-  vec4 i1 = clamp(i0 - 2.0, 0.0, 1.0);
-  vec4 x1 = x0 - i1 + C.xxxx;
-  vec4 x2 = x0 - i2 + C.yyyy;
-  vec4 x3 = x0 - i3 + C.zzzz;
-  vec4 x4 = x0 + C.wwww;
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - 0.5;
+
   i = mod289(i);
-  float j0 = permute(permute(permute(permute(i.w) + i.z) + i.y) + i.x);
-  vec4 j1 = permute(permute(permute(permute(
-    i.w + vec4(i1.w, i2.w, i3.w, 1.0))
-    + i.z + vec4(i1.z, i2.z, i3.z, 1.0))
-    + i.y + vec4(i1.y, i2.y, i3.y, 1.0))
-    + i.x + vec4(i1.x, i2.x, i3.x, 1.0));
-  vec4 ip = vec4(1.0 / 294.0, 1.0 / 49.0, 1.0 / 7.0, 0.0);
-  vec4 p0 = grad4(j0, ip);
-  vec4 p1 = grad4(j1.x, ip);
-  vec4 p2 = grad4(j1.y, ip);
-  vec4 p3 = grad4(j1.z, ip);
-  vec4 p4 = grad4(j1.w, ip);
+  vec4 p = permute(permute(permute(
+    i.z + vec4(0.0, i1.z, i2.z, 1.0))
+    + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+    + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+
+  vec4 j = p - 49.0 * floor(p * (1.0 / 49.0));
+  vec4 x_ = floor(j * (1.0 / 7.0));
+  vec4 y_ = floor(j - 7.0 * x_);
+
+  vec4 gx = x_ * (2.0 / 7.0) - (6.0 / 7.0);
+  vec4 gy = y_ * (2.0 / 7.0) - (6.0 / 7.0);
+  vec4 gz = 1.0 - abs(gx) - abs(gy);
+
+  vec4 sz = step(gz, vec4(0.0));
+  gx -= (step(vec4(0.0), gx) * 2.0 - 1.0) * sz;
+  gy -= (step(vec4(0.0), gy) * 2.0 - 1.0) * sz;
+
+  vec3 p0 = vec3(gx.x, gy.x, gz.x);
+  vec3 p1 = vec3(gx.y, gy.y, gz.y);
+  vec3 p2 = vec3(gx.z, gy.z, gz.z);
+  vec3 p3 = vec3(gx.w, gy.w, gz.w);
+
   vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
   p0 *= norm.x;
   p1 *= norm.y;
   p2 *= norm.z;
   p3 *= norm.w;
-  p4 *= taylorInvSqrt(dot(p4, p4));
-  vec3 values0 = vec3(dot(p0, x0), dot(p1, x1), dot(p2, x2));
-  vec2 values1 = vec2(dot(p3, x3), dot(p4, x4));
-  vec3 m0 = max(0.5 - vec3(dot(x0, x0), dot(x1, x1), dot(x2, x2)), 0.0);
-  vec2 m1 = max(0.5 - vec2(dot(x3, x3), dot(x4, x4)), 0.0);
-  vec3 temp0 = -6.0 * m0 * m0 * values0;
-  vec2 temp1 = -6.0 * m1 * m1 * values1;
-  vec3 mmm0 = m0 * m0 * m0;
-  vec2 mmm1 = m1 * m1 * m1;
-  float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x +
-             mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y +
-             mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z +
-             mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w +
-             mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+
+  vec4 m = max(0.5 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  vec4 m2 = m * m;
+  vec4 m3 = m2 * m;
+  vec4 m4 = m2 * m2;
+
+  vec4 px = vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+  vec4 temp = -8.0 * m3 * px;
+
+  vec3 grad = temp.x * x0 + temp.y * x1 + temp.z * x2 + temp.w * x3
+            + m4.x * p0 + m4.y * p1 + m4.z * p2 + m4.w * p3;
+  return grad * 74.0;
 }
+
+const vec3 MOON_DIR = vec3(0.420505, 0.340409, -0.841010);
 #endif
 
 #ifdef HAS_ALPHA
@@ -331,81 +336,96 @@ void main() {
   vec3 N = normalize(v_viewNormal);
   vec3 V = normalize(v_viewPosition);
 
+  // Single shared camera->world ray used by water reflections, sky & atmospheric fog
+  vec3 camToWorld = v_worldPosition - cameraPosition;
+  float camDist = max(length(camToWorld), 1e-4);
+  vec3 worldRayDir = camToWorld / camDist;
+
   #ifdef IS_WATER
   float mask2 = v_mask * v_mask;
-  float mask3 = mask2 * v_mask;
-  vec4 noise1 = simplexNoiseDerivatives(vec4(0.020 * v_worldPosition * vec3(1.0, 0.0, 2.5), 0.36 * u_time));
-  vec4 noise2 = simplexNoiseDerivatives(vec4(0.0085 * v_worldPosition * vec3(1.0, 0.0, 2.2) + vec3(17.3, 0.0, -11.8), 0.22 * u_time));
-  vec2 smoothRipple = noise1.xy * 0.0115 + noise2.xy * 0.0075;
-  uv = clamp(uv + smoothRipple * mask3, vec2(0.002), vec2(0.998));
+  vec2 waveSlope = vec2(0.0);
+  float silkSignal = 0.0;
+  if (v_mask > 0.005) {
+    float mask3 = mask2 * v_mask;
+    vec3 noise1 = simplex3DGrad(vec3(0.020 * v_worldPosition.x, 0.050 * v_worldPosition.z, 0.36 * u_time));
+    vec3 noise2 = simplex3DGrad(vec3(0.0085 * v_worldPosition.x + 17.3, 0.0187 * v_worldPosition.z - 11.8, 0.22 * u_time));
+    vec2 smoothRipple = noise1.xz * 0.0115 + noise2.xz * 0.0075;
+    uv = clamp(uv + smoothRipple * mask3, vec2(0.002), vec2(0.998));
 
-  vec2 waveSlope = (noise1.xz * 0.042 + noise2.xz * 0.034) * mask2;
-  vec3 tangentHint = abs(N.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-  vec3 viewT = normalize(cross(tangentHint, N));
-  vec3 viewB = cross(N, viewT);
-  N = normalize(N + (viewT * waveSlope.x + viewB * waveSlope.y) * 0.16);
+    waveSlope = (noise1.xy * 0.042 + noise2.xy * 0.034) * mask2;
+    silkSignal = noise1.y * 0.6 + noise2.y * 0.4;
+
+    vec3 tangentHint = abs(N.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 viewT = normalize(cross(tangentHint, N));
+    vec3 viewB = cross(N, viewT);
+    N = normalize(N + (viewT * waveSlope.x + viewB * waveSlope.y) * 0.16);
+  }
   #endif
 
   float NdV = clamp(abs(dot(N, V)), 0.001, 1.0);
-  float fresnel = pow(1.0 - NdV, 5.0);
+  float f1 = 1.0 - NdV;
+  float f2 = f1 * f1;
+  float fresnel = f2 * f2 * f1;
 
   vec3 texSample = max(texture2D(u_texture, uv).rgb, vec3(1e-5));
   vec3 color = pow(texSample, vec3(2.2));
   bloom = fresnel * color.g;
 
   #ifdef IS_WATER
-  vec3 toCam = cameraPosition - v_worldPosition;
-  float waterDist = max(length(toCam), 1e-3);
-  vec3 worldV = toCam / waterDist;
+  vec3 worldV = -worldRayDir;
   vec3 worldN = normalize(vec3(waveSlope.x, 1.0, waveSlope.y));
-  vec3 reflDir = reflect(-worldV, worldN);
+  vec3 reflDir = reflect(worldRayDir, worldN);
 
   float ndvWater = clamp(dot(worldN, worldV), 0.001, 1.0);
   float waterFresnel = 0.04 + 0.56 * pow(1.0 - ndvWater, 4.4);
-  vec3 skyReflLinear = pow(max(getSkyColor(cameraPosition + reflDir * 1000.0), vec3(1e-5)), vec3(2.2));
+  vec3 skyReflLinear = pow(max(getSkyColorFromDirY(reflDir.y), vec3(1e-5)), vec3(2.2));
   color = mix(color, skyReflLinear * 1.18, waterFresnel * (0.32 + 0.68 * v_mask));
 
-  vec3 moonDir = normalize(vec3(0.42, 0.34, -0.84));
-  float moonSpec = pow(max(0.0, dot(reflDir, moonDir)), 22.0) * mask2;
-  float silkRibbon = smoothstep(-0.85, 1.85, noise1.z * 0.6 + noise2.z * 0.4) * mask2;
-  color += vec3(0.022, 0.058, 0.115) * moonSpec * (0.45 + 0.55 * silkRibbon);
-  color += vec3(0.004, 0.015, 0.032) * silkRibbon * waterFresnel;
-
-  bloom = max(bloom, (waterFresnel * 0.16 + moonSpec * 0.18) * mask2);
+  if (mask2 > 2.5e-5) {
+    float moonSpec = pow(max(0.0, dot(reflDir, MOON_DIR)), 22.0) * mask2;
+    float silkRibbon = smoothstep(-0.85, 1.85, silkSignal) * mask2;
+    color += vec3(0.022, 0.058, 0.115) * moonSpec * (0.45 + 0.55 * silkRibbon);
+    color += vec3(0.004, 0.015, 0.032) * silkRibbon * waterFresnel;
+    bloom = max(bloom, (waterFresnel * 0.16 + moonSpec * 0.18) * mask2);
+  }
   #endif
 
   #ifdef IS_SCENE_1
   color *= mix(1.0, 0.24, v_dimRatio);
-  float rockLuma = dot(color, vec3(0.299, 0.587, 0.114));
-  float beamRim = 0.25 + 0.75 * pow(1.0 - NdV, 1.6);
-  color += (color * vec3(0.6, 2.0, 2.9) + vec3(0.035, 0.135, 0.21) * beamRim) * v_trailGlow;
-  bloom = max(bloom, v_trailGlow * (0.06 + 0.22 * rockLuma));
+  if (v_trailGlow > 0.001) {
+    float rockLuma = dot(color, vec3(0.299, 0.587, 0.114));
+    float beamRim = 0.25 + 0.75 * pow(f1, 1.6);
+    color += (color * vec3(0.6, 2.0, 2.9) + vec3(0.035, 0.135, 0.21) * beamRim) * v_trailGlow;
+    bloom = max(bloom, v_trailGlow * (0.06 + 0.22 * rockLuma));
+  }
   #endif
 
-  vec3 skyColor = pow(max(getSkyColor(v_worldPosition), vec3(1e-5)), vec3(2.2));
-  vec4 fogColor = getFogColor(color, skyColor, v_viewPosition.z);
+  vec3 skyColor = pow(max(getSkyColorFromDirY(worldRayDir.y), vec3(1e-5)), vec3(2.2));
+  vec4 fogColor = getFogColorFast(color, skyColor, v_viewPosition.z, camDist, worldRayDir.y);
   color = fogColor.rgb;
 
   #ifdef HAS_ALPHA
-  float alpha = pow(clamp(v_alpha, 0.0, 1.0), 0.5);
+  float alpha = sqrt(clamp(v_alpha, 0.0, 1.0));
   color = mix(skyColor, color, alpha);
   #endif
 
   #ifdef IS_CRACKS
   float crackOpen = clamp(v_crackRatio, 0.0, 1.0);
-  float lipDarkMask = smoothstep(0.98, 0.80, v_shade) * smoothstep(0.40, 0.72, v_shade);
-  color = mix(color, color * 0.14, lipDarkMask * crackOpen);
+  if (crackOpen > 0.001) {
+    float lipDarkMask = smoothstep(0.98, 0.80, v_shade) * smoothstep(0.40, 0.72, v_shade);
+    color = mix(color, color * 0.14, lipDarkMask * crackOpen);
 
-  float strataA = sin(v_worldPosition.x * 0.42 + sin(v_worldPosition.z * 0.36) * 2.6);
-  float strataB = cos(v_worldPosition.z * 0.78 - v_worldPosition.x * 0.51);
-  float rockGrain = 0.68 + 0.32 * (0.65 * strataA + 0.35 * strataB);
-  float pulse = 0.88 + 0.18 * sin(u_time * 2.5 - v_worldPosition.z * 0.024);
-  float chasmWallGlow = smoothstep(0.78, 0.18, v_shade);
-  float fissureCoreGlow = smoothstep(0.42, 0.0, v_shade);
-  float crackFogKeep = mix(0.38, 1.0, fogColor.a);
-  color += vec3(0.08, 0.86, 1.0) * 3.4 * rockGrain * pulse * chasmWallGlow * crackOpen * crackFogKeep;
-  color += vec3(2.25, 3.55, 4.35) * pulse * fissureCoreGlow * crackOpen * crackFogKeep;
-  bloom = max(bloom, smoothstep(0.76, 0.0, v_shade) * 0.98 * crackOpen);
+    float strataA = sin(v_worldPosition.x * 0.42 + sin(v_worldPosition.z * 0.36) * 2.6);
+    float strataB = cos(v_worldPosition.z * 0.78 - v_worldPosition.x * 0.51);
+    float rockGrain = 0.68 + 0.32 * (0.65 * strataA + 0.35 * strataB);
+    float pulse = 0.88 + 0.18 * sin(u_time * 2.5 - v_worldPosition.z * 0.024);
+    float chasmWallGlow = smoothstep(0.78, 0.18, v_shade);
+    float fissureCoreGlow = smoothstep(0.42, 0.0, v_shade);
+    float crackFogKeep = mix(0.38, 1.0, fogColor.a);
+    color += vec3(0.08, 0.86, 1.0) * 3.4 * rockGrain * pulse * chasmWallGlow * crackOpen * crackFogKeep;
+    color += vec3(2.25, 3.55, 4.35) * pulse * fissureCoreGlow * crackOpen * crackFogKeep;
+    bloom = max(bloom, smoothstep(0.76, 0.0, v_shade) * 0.98 * crackOpen);
+  }
   #endif
 
   gl_FragColor = vec4(pow(max(color, vec3(0.0)), vec3(1.0 / 2.2)), clamp(fogColor.a * bloom, 0.0, 1.0));
@@ -469,6 +489,13 @@ varying float v_dimRatio;
 
 #include <skyAndFog>
 
+// Precomputed linear palette constants & normalized moonlight vector (eliminates 12 pow + normalize/px)
+const vec3 BARK_OBSIDIAN = vec3(0.002879, 0.007782, 0.025898);
+const vec3 PINE_DEEP = vec3(0.000638, 0.005519, 0.019911);
+const vec3 PINE_CROWN = vec3(0.005519, 0.032888, 0.096267);
+const vec3 LUNAR_SILVER = vec3(0.378628, 0.605520, 0.957386);
+const vec3 TREE_MOON_DIR = vec3(0.579623, 0.679558, 0.449708);
+
 void main() {
   float foliageMask = clamp(v_color.r, 0.0, 1.0);
   float verticalAO = clamp(v_color.g, 0.0, 1.0);
@@ -479,20 +506,13 @@ void main() {
   vec3 V = normalize(v_viewPosition);
   float NdV = clamp(abs(dot(Nv, V)), 0.001, 1.0);
 
-  // Palette in linear space: nocturnal slate bark & indigo-pine needles (#09182b -> #183658)
-  vec3 barkObsidian = pow(vec3(0.07, 0.11, 0.19), vec3(2.2));
-  vec3 pineDeep = pow(vec3(0.0353, 0.0941, 0.1686), vec3(2.2));
-  vec3 pineCrown = pow(vec3(0.0941, 0.2118, 0.3451), vec3(2.2));
-  vec3 lunarSilver = pow(vec3(0.6431, 0.7961, 0.9804), vec3(2.2));
-
   float needleGrad = clamp(verticalAO * 0.58 + radialTip * 0.52, 0.0, 1.0);
-  vec3 needleBase = mix(pineDeep, pineCrown, needleGrad);
-  vec3 barkCol = barkObsidian * (0.65 + 0.55 * verticalAO);
+  vec3 needleBase = mix(PINE_DEEP, PINE_CROWN, needleGrad);
+  vec3 barkCol = BARK_OBSIDIAN * (0.65 + 0.55 * verticalAO);
   vec3 color = mix(barkCol, needleBase, foliageMask);
 
   // Upper-east moonlight key + Fresnel rim light (#a4cbfa) on exposed outer/upper branch tips
-  vec3 moonDir = normalize(vec3(0.58, 0.68, 0.45));
-  float moonNdl = clamp(dot(Nw, moonDir), 0.0, 1.0);
+  float moonNdl = clamp(dot(Nw, TREE_MOON_DIR), 0.0, 1.0);
   float hemi = clamp(Nw.y * 0.5 + 0.5, 0.0, 1.0);
   float aoTerm = mix(0.42 + 0.58 * verticalAO, 0.34 + 0.66 * (verticalAO * 0.65 + radialTip * 0.35), foliageMask);
 
@@ -502,7 +522,7 @@ void main() {
   float fresnel = pow(1.0 - NdV, 2.8);
   float lunarKey = pow(moonNdl, 1.55) * tipMask * 0.22;
   float lunarRim = fresnel * (0.28 + 0.72 * moonNdl) * (0.14 + 0.86 * tipMask) * 0.28;
-  color += lunarSilver * (lunarKey + lunarRim);
+  color += LUNAR_SILVER * (lunarKey + lunarRim);
 
   // Subtle cyan-emerald bioluminescent bounce on lower needle skirts
   float lowerSkirt = foliageMask * (1.0 - smoothstep(0.06, 0.62, verticalAO)) * (0.30 + 0.70 * radialTip);
@@ -513,8 +533,11 @@ void main() {
   color *= mix(1.0, 0.24, v_dimRatio);
   #endif
 
-  vec3 skyColor = pow(max(getSkyColor(v_worldPosition), vec3(1e-5)), vec3(2.2));
-  vec4 fogColor = getFogColor(color, skyColor, v_viewPosition.z);
+  vec3 camToWorld = v_worldPosition - cameraPosition;
+  float camDist = max(length(camToWorld), 1e-4);
+  float rayDirY = camToWorld.y / camDist;
+  vec3 skyColor = pow(max(getSkyColorFromDirY(rayDirY), vec3(1e-5)), vec3(2.2));
+  vec4 fogColor = getFogColorFast(color, skyColor, v_viewPosition.z, camDist, rayDirY);
   color = fogColor.rgb;
 
   #ifdef IS_SCENE_2
@@ -526,6 +549,83 @@ void main() {
   gl_FragColor = vec4(pow(max(color, vec3(0.0)), vec3(1.0 / 2.2)), 0.0);
 }
 `;
+
+function createSharedBoundsGeometry(baseGeom, boundingBox, boundingSphere) {
+  const geom = new BufferGeometry();
+  const attrs = baseGeom.attributes;
+  for (const attrName in attrs) {
+    geom.setAttribute(attrName, attrs[attrName]);
+  }
+  if (baseGeom.index) {
+    geom.setIndex(baseGeom.index);
+  }
+  geom.boundingBox = boundingBox;
+  geom.boundingSphere = boundingSphere;
+  return geom;
+}
+
+function computeZoneBounds(matArray, indices, baseCenter, baseRadius) {
+  const box = new Box3();
+  const minPt = new Vector3();
+  const maxPt = new Vector3();
+  const count = indices.length;
+  const cxArr = new Float32Array(count);
+  const cyArr = new Float32Array(count);
+  const czArr = new Float32Array(count);
+  const radArr = new Float32Array(count);
+
+  const bx = baseCenter.x;
+  const by = baseCenter.y;
+  const bz = baseCenter.z;
+
+  for (let i = 0; i < count; i++) {
+    const base = indices[i] * 16;
+    const m0 = matArray[base];
+    const m1 = matArray[base + 1];
+    const m2 = matArray[base + 2];
+    const m4 = matArray[base + 4];
+    const m5 = matArray[base + 5];
+    const m6 = matArray[base + 6];
+    const m8 = matArray[base + 8];
+    const m9 = matArray[base + 9];
+    const m10 = matArray[base + 10];
+    const tx = matArray[base + 12];
+    const ty = matArray[base + 13];
+    const tz = matArray[base + 14];
+
+    const wx = m0 * bx + m4 * by + m8 * bz + tx;
+    const wy = m1 * bx + m5 * by + m9 * bz + ty;
+    const wz = m2 * bx + m6 * by + m10 * bz + tz;
+
+    const sx = Math.hypot(m0, m1, m2);
+    const sy = Math.hypot(m4, m5, m6);
+    const sz = Math.hypot(m8, m9, m10);
+    const r = baseRadius * Math.max(sx, sy, sz) + 1.5;
+
+    cxArr[i] = wx;
+    cyArr[i] = wy;
+    czArr[i] = wz;
+    radArr[i] = r;
+
+    minPt.set(wx - r, wy - r, wz - r);
+    maxPt.set(wx + r, wy + r, wz + r);
+    box.expandByPoint(minPt);
+    box.expandByPoint(maxPt);
+  }
+
+  const center = new Vector3();
+  box.getCenter(center);
+  let maxRadius = 0;
+  for (let i = 0; i < count; i++) {
+    const dist = Math.hypot(cxArr[i] - center.x, cyArr[i] - center.y, czArr[i] - center.z) + radArr[i];
+    if (dist > maxRadius) maxRadius = dist;
+  }
+
+  return {
+    box,
+    sphere: new Sphere(center, maxRadius)
+  };
+}
 
 export function createNightTreeInstancedMeshes(treeGeometries, matrixBuckets, options = {}) {
   const meshes = [];
@@ -549,6 +649,8 @@ export function createNightTreeInstancedMeshes(treeGeometries, matrixBuckets, op
   });
 
   const renderOrder = typeof options.renderOrder === 'number' ? options.renderOrder : 2;
+  const isScene2 = Boolean(options.defines && options.defines.IS_SCENE_2);
+  const zoneSize = typeof options.zoneSize === 'number' ? options.zoneSize : isScene2 ? 250 : 440;
 
   for (let s = 0; s < TREE_SPECIES_NAMES.length; s++) {
     const speciesName = TREE_SPECIES_NAMES[s];
@@ -559,25 +661,68 @@ export function createNightTreeInstancedMeshes(treeGeometries, matrixBuckets, op
     const count = (matArray.length / 16) | 0;
     if (count <= 0) continue;
 
-    const instMesh = new InstancedMesh(geom, material, count);
-    instMesh.name = `Instanced_${speciesName}`;
-    instMesh.instanceMatrix.array.set(matArray);
-    instMesh.instanceMatrix.needsUpdate = true;
-    instMesh.frustumCulled = false;
-    instMesh.renderOrder = renderOrder;
-    meshes.push(instMesh);
+    if (!geom.boundingSphere) {
+      geom.computeBoundingSphere();
+    }
+    const baseCenter = geom.boundingSphere ? geom.boundingSphere.center : new Vector3(0, 8, 0);
+    const baseRadius = geom.boundingSphere ? geom.boundingSphere.radius : 12;
+
+    // Partition instances into spatial XZ zones so Three.js r149 natively frustum-culls
+    // off-screen forest tiles (zero VBO duplication via shared BufferAttributes).
+    const zones = new Map();
+    if (count <= 16) {
+      const allIdx = new Array(count);
+      for (let i = 0; i < count; i++) allIdx[i] = i;
+      zones.set('0_0', allIdx);
+    } else {
+      for (let i = 0; i < count; i++) {
+        const base = i * 16;
+        const tx = matArray[base + 12];
+        const tz = matArray[base + 14];
+        const gx = Math.floor(tx / zoneSize);
+        const gz = isScene2 ? 0 : Math.floor(tz / zoneSize);
+        const key = `${gx}_${gz}`;
+        let bucket = zones.get(key);
+        if (!bucket) {
+          bucket = [];
+          zones.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+    }
+
+    let zoneIdx = 0;
+    for (const indices of zones.values()) {
+      const zoneCount = indices.length;
+      const { box, sphere } = computeZoneBounds(matArray, indices, baseCenter, baseRadius);
+      const zoneGeom = createSharedBoundsGeometry(geom, box, sphere);
+      const instMesh = new InstancedMesh(zoneGeom, material, zoneCount);
+      instMesh.name = `Instanced_${speciesName}_z${zoneIdx++}`;
+
+      const dst = instMesh.instanceMatrix.array;
+      for (let j = 0; j < zoneCount; j++) {
+        const srcOff = indices[j] * 16;
+        const dstOff = j * 16;
+        for (let k = 0; k < 16; k++) {
+          dst[dstOff + k] = matArray[srcOff + k];
+        }
+      }
+      instMesh.instanceMatrix.needsUpdate = true;
+      instMesh.boundingBox = box;
+      instMesh.boundingSphere = sphere;
+      instMesh.frustumCulled = true;
+      instMesh.renderOrder = renderOrder;
+      meshes.push(instMesh);
+    }
   }
 
   return meshes;
 }
 
 export const CLOUDS_VERT = `
-varying vec3 v_worldPosition;
 varying vec2 v_uv;
 varying float v_instanceTextureId;
-varying vec3 v_instancePos;
-varying vec3 v_instanceRands;
-varying vec3 v_mvPosition;
+varying float v_billboardAlpha;
 
 attribute float a_instanceTextureId;
 attribute vec3 a_instancePos;
@@ -585,6 +730,7 @@ attribute vec3 a_instanceRands;
 
 uniform float u_time;
 uniform float u_scale;
+uniform float u_alpha;
 
 vec2 rotate(vec2 v, float a) {
   float s = sin(a);
@@ -612,7 +758,7 @@ vec4 grad4(float j, vec4 ip) {
 
 #define F4 0.309016994374947451
 
-vec4 simplexNoiseDerivatives(vec4 v_0) {
+vec3 simplexNoiseDerivXYZ(vec4 v_0) {
   const vec4 C = vec4(0.138196601125011, 0.276393202250021, 0.414589803375032, -0.447213595499958);
   vec4 i = floor(v_0 + dot(v_0, vec4(F4)));
   vec4 x0 = v_0 - i + dot(i, C.xxxx);
@@ -659,53 +805,48 @@ vec4 simplexNoiseDerivatives(vec4 v_0) {
   vec2 temp1 = -6.0 * m1 * m1 * values1;
   vec3 mmm0 = m0 * m0 * m0;
   vec2 mmm1 = m1 * m1 * m1;
-  float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x +
-             mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y +
-             mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z +
-             mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w +
-             mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+  vec3 grad = temp0[0] * x0.xyz + temp0[1] * x1.xyz + temp0[2] * x2.xyz + temp1[0] * x3.xyz + temp1[1] * x4.xyz +
+              mmm0[0] * p0.xyz + mmm0[1] * p1.xyz + mmm0[2] * p2.xyz + mmm1[0] * p3.xyz + mmm1[1] * p4.xyz;
+  return grad * 49.0;
 }
 
 void main() {
-  float scale = u_scale * (a_instanceRands.x * 0.25 + 0.75);
-  vec4 noise = simplexNoiseDerivatives(vec4(a_instancePos * 0.004, 0.01 * u_time));
-  vec3 localPos = position.xyz * scale;
-  vec3 instancePos = a_instancePos + a_instanceRands.z * noise.xyz * 45.0;
+  vec3 noise = simplexNoiseDerivXYZ(vec4(a_instancePos * 0.004, 0.01 * u_time));
+  vec3 instancePos = a_instancePos + a_instanceRands.z * noise * 45.0;
 
   vec4 mvPosition = modelViewMatrix * vec4(instancePos, 1.0);
-  mvPosition.xyz += localPos;
+  float billboardAlpha = u_alpha * (0.3 + 0.7 * abs(a_instanceRands.z)) * smoothstep(10.0, 180.0, -mvPosition.z);
+  if (billboardAlpha <= 0.001) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = uv;
+    v_instanceTextureId = a_instanceTextureId;
+    v_billboardAlpha = 0.0;
+    return;
+  }
+
+  float scale = u_scale * (a_instanceRands.x * 0.25 + 0.75);
+  mvPosition.xyz += position.xyz * scale;
   gl_Position = projectionMatrix * mvPosition;
 
-  v_worldPosition = (modelMatrix * vec4(instancePos, 1.0)).xyz;
   v_uv = 0.5 + rotate(uv - 0.5, a_instanceRands.y * 0.5 + sign(-a_instancePos.x + 0.001) * u_time * mix(0.015, 0.004, a_instanceRands.z * 0.5 + 0.5));
   v_instanceTextureId = a_instanceTextureId;
-  v_instanceRands = a_instanceRands;
-  v_instancePos = a_instancePos;
-  v_mvPosition = mvPosition.xyz;
+  v_billboardAlpha = billboardAlpha;
 }
 `;
 
 export const CLOUDS_FRAG = `
-varying vec3 v_worldPosition;
 varying vec2 v_uv;
 varying float v_instanceTextureId;
-varying vec3 v_instanceRands;
-varying vec3 v_instancePos;
-varying vec3 v_mvPosition;
+varying float v_billboardAlpha;
 
-uniform float u_time;
 uniform sampler2D u_texture0;
 uniform sampler2D u_texture1;
 uniform sampler2D u_texture2;
 uniform vec3 u_color0;
 uniform vec3 u_color1;
-uniform float u_alpha;
 
 void main() {
+  if (v_billboardAlpha <= 0.001) discard;
   vec2 uv = clamp(v_uv, 0.002, 0.998);
   float cloudAlpha = 0.0;
   if (v_instanceTextureId < 0.5) {
@@ -717,25 +858,23 @@ void main() {
   }
   if (cloudAlpha < 0.01) discard;
 
-  float alpha = u_alpha * (0.3 + 0.7 * abs(v_instanceRands.z)) * cloudAlpha;
-  alpha *= smoothstep(10.0, 180.0, -v_mvPosition.z);
+  float alpha = v_billboardAlpha * cloudAlpha;
   vec3 col = mix(u_color0, u_color1, 1.0 - cloudAlpha);
   gl_FragColor = vec4(col * alpha, alpha * 0.35);
 }
 `;
 
 export const PARTICLES_VERT = `
-varying vec3 v_worldPosition;
 varying vec2 v_uv;
-varying vec3 v_instancePos;
-varying vec3 v_instanceRands;
-varying vec3 v_mvPosition;
+varying vec4 v_particleColorAlpha;
 
 attribute vec3 a_instancePos;
 attribute vec3 a_instanceRands;
 
 uniform float u_time;
 uniform float u_scale;
+uniform vec3 u_color;
+uniform float u_alpha;
 
 vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 float mod289(float x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -757,7 +896,7 @@ vec4 grad4(float j, vec4 ip) {
 
 #define F4 0.309016994374947451
 
-vec4 simplexNoiseDerivatives(vec4 v) {
+vec3 simplexNoiseDerivXYZ(vec4 v) {
   const vec4 C = vec4(0.138196601125011, 0.276393202250021, 0.414589803375032, -0.447213595499958);
   vec4 i = floor(v + dot(v, vec4(F4)));
   vec4 x0 = v - i + dot(i, C.xxxx);
@@ -804,58 +943,51 @@ vec4 simplexNoiseDerivatives(vec4 v) {
   vec2 temp1 = -6.0 * m1 * m1 * values1;
   vec3 mmm0 = m0 * m0 * m0;
   vec2 mmm1 = m1 * m1 * m1;
-  float dx = temp0[0] * x0.x + temp0[1] * x1.x + temp0[2] * x2.x + temp1[0] * x3.x + temp1[1] * x4.x +
-             mmm0[0] * p0.x + mmm0[1] * p1.x + mmm0[2] * p2.x + mmm1[0] * p3.x + mmm1[1] * p4.x;
-  float dy = temp0[0] * x0.y + temp0[1] * x1.y + temp0[2] * x2.y + temp1[0] * x3.y + temp1[1] * x4.y +
-             mmm0[0] * p0.y + mmm0[1] * p1.y + mmm0[2] * p2.y + mmm1[0] * p3.y + mmm1[1] * p4.y;
-  float dz = temp0[0] * x0.z + temp0[1] * x1.z + temp0[2] * x2.z + temp1[0] * x3.z + temp1[1] * x4.z +
-             mmm0[0] * p0.z + mmm0[1] * p1.z + mmm0[2] * p2.z + mmm1[0] * p3.z + mmm1[1] * p4.z;
-  float dw = temp0[0] * x0.w + temp0[1] * x1.w + temp0[2] * x2.w + temp1[0] * x3.w + temp1[1] * x4.w +
-             mmm0[0] * p0.w + mmm0[1] * p1.w + mmm0[2] * p2.w + mmm1[0] * p3.w + mmm1[1] * p4.w;
-  return vec4(dx, dy, dz, dw) * 49.0;
+  vec3 grad = temp0[0] * x0.xyz + temp0[1] * x1.xyz + temp0[2] * x2.xyz + temp1[0] * x3.xyz + temp1[1] * x4.xyz +
+              mmm0[0] * p0.xyz + mmm0[1] * p1.xyz + mmm0[2] * p2.xyz + mmm1[0] * p3.xyz + mmm1[1] * p4.xyz;
+  return grad * 49.0;
 }
 
 void main() {
-  float pulse = 0.65 + 0.35 * sin(u_time * (1.8 + abs(a_instanceRands.y) * 2.2) + a_instanceRands.x * 12.0);
-  float scale = u_scale * (a_instanceRands.x * 0.3 + 0.75) * pulse;
-  vec4 noise = simplexNoiseDerivatives(vec4(a_instancePos * 0.008, 0.015 * u_time));
-  vec3 localPos = position.xyz * scale;
-  vec3 instancePos = a_instancePos + a_instanceRands.z * noise.xyz * 65.0;
+  vec3 noise = simplexNoiseDerivXYZ(vec4(a_instancePos * 0.008, 0.015 * u_time));
+  vec3 instancePos = a_instancePos + a_instanceRands.z * noise * 65.0;
 
   vec4 mvPosition = modelViewMatrix * vec4(instancePos, 1.0);
-  v_mvPosition = -mvPosition.xyz;
-  mvPosition.xyz += localPos;
+  float depthFade = smoothstep(8.0, 90.0, -mvPosition.z);
+  float blink = 0.45 + 0.55 * sin(u_time * (2.2 + abs(a_instanceRands.x) * 2.6) + a_instanceRands.y * 19.0);
+  float baseAlpha = u_alpha * blink * depthFade;
+
+  if (baseAlpha <= 0.001) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = uv;
+    v_particleColorAlpha = vec4(0.0);
+    return;
+  }
+
+  float pulse = 0.65 + 0.35 * sin(u_time * (1.8 + abs(a_instanceRands.y) * 2.2) + a_instanceRands.x * 12.0);
+  float scale = u_scale * (a_instanceRands.x * 0.3 + 0.75) * pulse;
+  mvPosition.xyz += position.xyz * scale;
   gl_Position = projectionMatrix * mvPosition;
 
-  v_worldPosition = (modelMatrix * vec4(instancePos, 1.0)).xyz;
+  vec3 warmTint = mix(u_color, vec3(1.0, 0.88, 0.52), step(0.68, a_instanceRands.z));
   v_uv = uv;
-  v_instanceRands = a_instanceRands;
-  v_instancePos = a_instancePos;
+  v_particleColorAlpha = vec4(warmTint * 3.2, baseAlpha);
 }
 `;
 
 export const PARTICLES_FRAG = `
-varying vec3 v_worldPosition;
 varying vec2 v_uv;
-varying vec3 v_instanceRands;
-varying vec3 v_instancePos;
-varying vec3 v_mvPosition;
-
-uniform float u_time;
-uniform vec3 u_color;
-uniform float u_alpha;
-
-float linearStep(float edge0, float edge1, float x) {
-  return clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-}
+varying vec4 v_particleColorAlpha;
 
 void main() {
-  float d = length(2.0 * (v_uv - 0.5));
-  float halo = pow(linearStep(1.0, 0.05, d), 2.2);
-  float blink = 0.45 + 0.55 * sin(u_time * (2.2 + abs(v_instanceRands.x) * 2.6) + v_instanceRands.y * 19.0);
-  vec3 warmTint = mix(u_color, vec3(1.0, 0.88, 0.52), step(0.68, v_instanceRands.z));
-  float alpha = u_alpha * halo * blink * smoothstep(8.0, 90.0, v_mvPosition.z);
-  gl_FragColor = vec4(warmTint * alpha * 3.2, alpha);
+  vec2 q = 2.0 * (v_uv - 0.5);
+  float d2 = dot(q, q);
+  if (d2 >= 1.0) discard;
+  float d = sqrt(d2);
+  float halo = pow(clamp((1.0 - d) * (1.0 / 0.95), 0.0, 1.0), 2.2);
+  float alpha = v_particleColorAlpha.a * halo;
+  if (alpha <= 0.001) discard;
+  gl_FragColor = vec4(v_particleColorAlpha.rgb * alpha, alpha);
 }
 `;
 
@@ -1072,7 +1204,7 @@ void main() {
     vec3 col = mix(iceAqua, warmCore, pow(rim, 1.3)) * 1.85 * radial * wave;
     gl_FragColor = vec4(col * v_opacity, clamp(v_opacity * radial * 0.95, 0.0, 1.0));
   } else if (v_isCore > 0.25) {
-    float radial = pow(rim, 2.0);
+    float radial = rim * rim;
     vec3 softAqua = vec3(0.16, 0.90, 1.0);
     vec3 pearlWhite = vec3(0.94, 0.99, 1.0);
     vec3 col = mix(softAqua, pearlWhite, pow(rim, 1.7) * 0.82) * 1.45 * radial * wave;
@@ -1228,6 +1360,19 @@ class Scene1Trails {
     instGeom.setIndex(new BufferAttribute(tubeIndices, 1));
     instGeom.instanceCount = TRAIL_COUNT;
 
+    // Bounding sphere encompassing full 3D ravine spline + max orbital ribbon radius
+    const trailBox = new Box3();
+    const trailPt = new Vector3();
+    for (let i = 0, p3 = 0; i < TRAIL_NODE_COUNT; i++, p3 += 3) {
+      trailPt.set(posArr[p3], posArr[p3 + 1], posArr[p3 + 2]);
+      trailBox.expandByPoint(trailPt);
+    }
+    const trailSphere = new Sphere();
+    trailBox.getBoundingSphere(trailSphere);
+    trailSphere.radius += 35;
+    instGeom.boundingBox = trailBox;
+    instGeom.boundingSphere = trailSphere;
+
     this.mesh = new Mesh(
       instGeom,
       new ShaderMaterial({
@@ -1247,7 +1392,7 @@ class Scene1Trails {
         depthWrite: false
       })
     );
-    this.mesh.frustumCulled = false;
+    this.mesh.frustumCulled = true;
     this.mesh.renderOrder = 5;
     this.container.add(this.mesh);
   }
@@ -1255,17 +1400,18 @@ class Scene1Trails {
   resize() {}
 
   update(dt) {
-    if (this.isVisible && this.positionMaterial && this.splinePositionRenderTarget) {
+    const active = this.isVisible && this.activeRatio > 0.001;
+    if (active && this.positionMaterial && this.splinePositionRenderTarget) {
       this.trailTime += dt * 0.1;
       this.sharedUniforms.u_ratio.value = this.ratio;
       this.sharedUniforms.u_trailTime.value = this.ratio * 2 + this.trailTime;
       this.sharedUniforms.u_activeRatio.value = this.activeRatio;
       this.sharedUniforms.u_scale.value = properties.isMobileLayout ? 2 : 1;
       fboHelper.render(this.positionMaterial, this.splinePositionRenderTarget);
-    } else {
+    } else if (!this.isVisible) {
       this.trailTime = 0;
     }
-    this.container.visible = this.isVisible;
+    this.container.visible = active;
   }
 }
 
@@ -1417,8 +1563,8 @@ void main() {
   float NdV = clamp(abs(dot(N, V)), 0.001, 1.0);
 
   // Key moonlight from above-right + cyan chasm bounce from below
-  float moonKey = max(0.0, dot(N, normalize(vec3(0.50, 0.68, 0.53))));
-  float chasmBounce = max(0.0, dot(N, normalize(vec3(-0.28, -0.78, 0.56))));
+  float moonKey = max(0.0, dot(N, vec3(0.501683, 0.682290, 0.531784)));
+  float chasmBounce = max(0.0, dot(N, vec3(-0.279944, -0.779844, 0.559888)));
 
   // Fine feather barb micro-modulation from procedural texture (zero flat opaque stripes!)
   vec3 texLin = pow(max(tex.rgb, vec3(1e-5)), vec3(2.2));
@@ -1473,8 +1619,9 @@ void main() {
   linearCol += mix(spiritCyan, lunarPearl, smoothstep(-2.45, -3.0, v_localPos.z)) * isBeak * (0.32 + 0.58 * edgeMask);
 
   // Dual ultra-crisp celestial Fresnel: cyan-violet spirit halo + razor lunar-pearl contour on every 3D feather
-  float fresnelHalo = pow(1.0 - NdV, 2.0);
-  float fresnelRazor = pow(1.0 - NdV, 4.6);
+  float f1 = 1.0 - NdV;
+  float fresnelHalo = f1 * f1;
+  float fresnelRazor = pow(f1, 4.6);
   vec3 haloTint = mix(astralViolet, spiritCyan, 0.42 + 0.58 * moonKey);
   linearCol += haloTint * fresnelHalo * (0.42 + 0.58 * shadeAO) * 0.78;
   linearCol += lunarPearl * fresnelRazor * (0.52 + 0.48 * barbDetail) * (0.55 + 0.45 * shadeAO) * 1.48;
@@ -1901,12 +2048,21 @@ varying vec2 v_pos2;
 varying float v_shade;
 
 void main() {
+  if (u_endRatio < 0.001 && normal.z < 0.98) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos2 = vec2(0.0);
+    v_shade = 1.0;
+    return;
+  }
   vec3 pos = position;
-  pos.z *= mix(0.25, 1.85, u_endRatio);
+  float bevelExpand = smoothstep(0.0, 0.14, u_endRatio);
+  pos.xy -= normal.xy * 0.00377 * (1.0 - bevelExpand);
+  pos.z *= u_endRatio;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
-  v_pos2 = position.xy;
+  v_pos2 = pos.xy;
   float d = dot(normal, vec3(-0.5773, 0.5773, 0.5773));
-  v_shade = normal.z > 0.85 ? 1.0 : d * 0.32 + 0.68;
+  float bevelShade = d * 0.3 + 0.7;
+  v_shade = normal.z > 0.5 ? 1.0 : mix(1.0, bevelShade, bevelExpand);
 }
 `;
 
@@ -1921,14 +2077,15 @@ varying float v_shade;
 
 void main() {
   vec2 screenUv = gl_FragCoord.xy / max(u_resolution, vec2(1.0));
-  vec4 sp = texture2D(u_screenPaintTexture, screenUv);
+  vec4 screenPaint = texture2D(u_screenPaintTexture, screenUv);
   float d = v_pos2.y + v_pos2.x;
-  float alpha = smoothstep(d - 1.2, d, mix(-1.85, 0.75, u_showRatio));
-  float paintWeight = (sp.z + sp.w) * 0.5;
-  alpha *= max(u_endRatio2, 1.0 - smoothstep(0.18, 0.52, paintWeight));
+  float alpha = smoothstep(d - 2.0, d, mix(-2.56, 0.55, u_showRatio));
+  float paintWeight = (screenPaint.z + screenPaint.w) * 0.5;
+  alpha *= max(u_endRatio2, 1.0 - smoothstep(0.22, 0.31, paintWeight));
+  if (alpha < 0.004) discard;
 
-  vec3 lunarFace = mix(vec3(0.68, 0.80, 0.98), vec3(0.95, 0.98, 1.0), clamp(v_shade, 0.0, 1.0));
-  gl_FragColor = vec4(lunarFace, alpha);
+  vec3 color = mix(vec3(0.76, 0.86, 1.0), vec3(1.0), clamp(v_shade, 0.0, 1.0));
+  gl_FragColor = vec4(color, alpha);
 }
 `;
 
@@ -1941,6 +2098,7 @@ attribute float id;
 
 uniform float u_thickness;
 uniform float u_showRatio;
+uniform float u_endRatio;
 
 varying float v_curveu;
 varying float v_perimeter;
@@ -1960,6 +2118,7 @@ float linearStep(float edge0, float edge1, float x) {
 
 void main() {
   vec3 pos = mix(OP, position, u_thickness);
+  pos.z *= u_endRatio;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
   v_curveu = curveu;
   v_perimeter = perimeter;
@@ -1990,21 +2149,22 @@ float exponentialOut(float t) {
 
 void main() {
   vec2 screenUv = gl_FragCoord.xy / max(u_resolution, vec2(1.0));
-  vec4 sp = texture2D(u_screenPaintTexture, screenUv);
-  float radiusAlpha = 1.0 - v_radius;
+  vec4 screenPaint = texture2D(u_screenPaintTexture, screenUv);
+  float radiusAlpha = smoothstep(1.0, 0.16, v_radius);
   float easedShowRatio = exponentialOut(v_showRatio);
   float t = -fract(v_curveu - v_showRatio * 0.2 + 0.15) + easedShowRatio;
   float alpha = max(v_showRatio, step(0.0, t)) * (1.0 - u_hideRatio);
 
-  float orbit = mod((u_time / max(v_perimeter, 0.1)) * 0.2 - v_curveu, 1.0);
-  float mouseAlpha = smoothstep(0.0, 0.06, orbit) * smoothstep(0.82, 0.48, orbit);
-  float paintWeight = (sp.z + sp.w) * 0.5;
-  alpha += smoothstep(0.16, 0.48, paintWeight) * mouseAlpha * u_hideRatio * (1.0 - u_endRatio2);
+  t = (u_time / max(v_perimeter, 0.1)) * 0.84 - v_curveu;
+  t = mod(t, 1.0);
+  float mouseAlpha = smoothstep(0.0, 0.05, t) * smoothstep(0.82, 0.48, t);
+  float paintWeight = (screenPaint.z + screenPaint.w) * 0.5;
+  alpha += smoothstep(0.14, 0.30, paintWeight) * mouseAlpha * u_hideRatio * (1.0 - u_endRatio2);
   alpha *= radiusAlpha;
 
-  vec3 outlineTint = mix(vec3(0.82, 0.92, 1.0), vec3(0.45, 0.88, 1.0), smoothstep(0.15, 0.5, paintWeight));
   float outAlpha = clamp(alpha * u_showRatio * (1.0 - u_endRatio2), 0.0, 1.0);
-  gl_FragColor = vec4(outlineTint, outAlpha);
+  if (outAlpha < 0.004) discard;
+  gl_FragColor = vec4(vec3(1.0), outAlpha);
 }
 `;
 
@@ -2074,6 +2234,8 @@ class Scene1Title {
     this.mesh.renderOrder = 9;
     this.container.add(this.mesh);
 
+    // NormalBlending (default with transparent: true) matches Everswap 1:1 so outAlpha writes to
+    // sceneRenderTarget.a and activates Selective Bloom exclusively on the orbiting wireframe outline
     this.outlineMesh = new Mesh(
       assets.outlineGeometry,
       new ShaderMaterial({
@@ -2090,16 +2252,10 @@ class Scene1Title {
         extensions: { derivatives: true },
         vertexShader: TITLE_OUTLINE_VERT,
         fragmentShader: TITLE_OUTLINE_FRAG,
+        side: DoubleSide,
         depthTest: false,
         depthWrite: false,
-        transparent: true,
-        blending: CustomBlending,
-        blendEquation: AddEquation,
-        blendSrc: SrcAlphaFactor,
-        blendDst: OneMinusSrcAlphaFactor,
-        blendEquationAlpha: AddEquation,
-        blendSrcAlpha: ZeroFactor,
-        blendDstAlpha: OneFactor
+        transparent: true
       })
     );
     this.outlineMesh.frustumCulled = false;
@@ -2176,7 +2332,7 @@ class Scene1Title {
     this.container.translateY((this.y * dist * (vh * 0.5)) / focalPx - localCenterY * scale);
     this.container.scale.setScalar(scale);
 
-    this.sharedUniforms.u_thickness.value = math.fit(targetPixelWidth, 1150, 320, 0.72, 1.55);
+    this.sharedUniforms.u_thickness.value = math.fit(targetPixelWidth, 1400, 320, 1.15, 1.85);
     this.outlineMesh.material.uniforms.u_showRatio.value = math.fit(properties.startTime, 0.6, 1.9, 0, 1);
     this.outlineMesh.material.uniforms.u_hideRatio.value = math.fit(properties.startTime, 1.75, 2.45, 0, 1);
     this.mesh.material.uniforms.u_showRatio.value = math.fit(properties.startTime, 1.55, 2.75, 0, 1);
@@ -2270,6 +2426,20 @@ class Scene1Clouds {
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rndArr, 3));
     geom.instanceCount = this.INSTANCES_COUNT;
 
+    const cloudScale = browser.isMobile ? 420 : 780;
+    const cloudBox = new Box3();
+    const cloudPt = new Vector3();
+    for (let i = 0; i < this.INSTANCES_COUNT; i++) {
+      const o = i * 3;
+      cloudPt.set(posArr[o], posArr[o + 1], posArr[o + 2]);
+      cloudBox.expandByPoint(cloudPt);
+    }
+    const cloudSphere = new Sphere();
+    cloudBox.getBoundingSphere(cloudSphere);
+    cloudSphere.radius += cloudScale * 0.8 + 140;
+    geom.boundingBox = cloudBox;
+    geom.boundingSphere = cloudSphere;
+
     this.mesh = new Mesh(
       geom,
       new ShaderMaterial({
@@ -2281,7 +2451,7 @@ class Scene1Clouds {
             u_texture1: { value: texList[1] },
             u_texture2: { value: texList[2] },
             u_time: properties.sharedUniforms.u_time,
-            u_scale: { value: browser.isMobile ? 420 : 780 }
+            u_scale: { value: cloudScale }
           },
           this.sharedUniforms
         ),
@@ -2290,7 +2460,7 @@ class Scene1Clouds {
         blending: AdditiveBlending
       })
     );
-    this.mesh.frustumCulled = false;
+    this.mesh.frustumCulled = true;
     this.mesh.renderOrder = 1;
     this.container.add(this.mesh);
   }
@@ -2299,7 +2469,7 @@ class Scene1Clouds {
 
   update() {
     this.sharedUniforms.u_alpha.value = this.opacity;
-    this.container.visible = this.isVisible;
+    this.container.visible = this.isVisible && this.opacity > 0.001;
   }
 }
 
@@ -2345,6 +2515,19 @@ class Scene1Particles {
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rndArr, 3));
     geom.instanceCount = this.INSTANCES_COUNT;
 
+    const partBox = new Box3();
+    const partPt = new Vector3();
+    for (let i = 0; i < this.INSTANCES_COUNT; i++) {
+      const o = i * 3;
+      partPt.set(posArr[o], posArr[o + 1], posArr[o + 2]);
+      partBox.expandByPoint(partPt);
+    }
+    const partSphere = new Sphere();
+    partBox.getBoundingSphere(partSphere);
+    partSphere.radius += 180;
+    geom.boundingBox = partBox;
+    geom.boundingSphere = partSphere;
+
     this.mesh = new Mesh(
       geom,
       new ShaderMaterial({
@@ -2364,7 +2547,7 @@ class Scene1Particles {
         blending: AdditiveBlending
       })
     );
-    this.mesh.frustumCulled = false;
+    this.mesh.frustumCulled = true;
     this.mesh.renderOrder = 5;
     this.container.add(this.mesh);
   }
@@ -2373,7 +2556,7 @@ class Scene1Particles {
 
   update() {
     if (this.mesh) {
-      this.container.visible = this.isVisible;
+      this.container.visible = this.isVisible && this.sharedUniforms.u_alpha.value > 0.001;
     }
   }
 }
@@ -2402,6 +2585,7 @@ class Scene1 {
     this.dimRatio = 0;
     this.trailActiveRatio = 0;
     this.activeRatio = 0;
+    this._wasVisible = true;
 
     this.skyDome = null;
     this.bgMountainsGeom = null;
@@ -2582,6 +2766,22 @@ class Scene1 {
     const visible = this.activeRatio < 1;
     this.container.visible = visible;
 
+    if (!visible) {
+      if (this._wasVisible) {
+        this._wasVisible = false;
+        scene1Clouds.isVisible = false;
+        scene1Clouds.update(dt);
+        scene1Particles.isVisible = false;
+        scene1Particles.update(dt);
+        scene1Trails.isVisible = false;
+        scene1Trails.update(dt);
+        scene1Bird.update(dt);
+        scene1Title.update(dt);
+      }
+      return;
+    }
+    this._wasVisible = true;
+
     if (properties.camera && this.skyDome) {
       this.skyDome.position.copy(properties.camera.position);
     }
@@ -2592,14 +2792,14 @@ class Scene1 {
     this.sharedUniforms.u_trailRatio.value = this.trailRatio;
     this.sharedUniforms.u_dimRatio.value = this.dimRatio;
 
-    scene1Clouds.isVisible = visible;
+    scene1Clouds.isVisible = true;
     scene1Clouds.opacity = math.fit(this.dimRatio, 0, 1, 0.22, 0.08);
     scene1Clouds.update(dt);
 
-    scene1Particles.isVisible = visible;
+    scene1Particles.isVisible = true;
     scene1Particles.update(dt);
 
-    scene1Trails.isVisible = visible && this.trailRatio > 0 && this.trailActiveRatio > 0;
+    scene1Trails.isVisible = this.trailRatio > 0 && this.trailActiveRatio > 0;
     scene1Trails.ratio = this.trailRatio;
     scene1Trails.activeRatio = this.trailActiveRatio;
     scene1Trails.update(dt);

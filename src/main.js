@@ -26,6 +26,7 @@ import { ui } from './ui/navigation.js';
 import { perfMonitor } from './perf/perfMonitor.js';
 
 let _needsResize = false;
+let _needsScaleUpdate = false;
 let _lastFrameTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
 function setupEnvironmentClasses() {
@@ -88,6 +89,52 @@ function onResize() {
   _needsResize = true;
 }
 
+function _computeRenderDimensions(vw, vh) {
+  const upScale = Math.max(1, settings.UP_SCALE || 1);
+  let rawW = vw * settings.DPR;
+  let rawH = vh * settings.DPR;
+
+  if (settings.USE_PIXEL_LIMIT === true && rawW * rawH > settings.MAX_PIXEL_COUNT) {
+    const aspect = rawW / Math.max(1, rawH);
+    rawH = Math.sqrt(settings.MAX_PIXEL_COUNT / Math.max(1e-4, aspect));
+    rawW = Math.ceil(rawH * aspect);
+    rawH = Math.ceil(rawH);
+  }
+
+  const outW = Math.max(1, Math.ceil(rawW));
+  const outH = Math.max(1, Math.ceil(rawH));
+  const w = Math.max(1, Math.ceil(outW / upScale));
+  const h = Math.max(1, Math.ceil(outH / upScale));
+
+  const useFsrOutput =
+    upScale > 1.001 && Boolean(postprocessing.upscaler && postprocessing.upscaler.enabled);
+  const canvasW = useFsrOutput ? outW : w;
+  const canvasH = useFsrOutput ? outH : h;
+
+  return { w, h, canvasW, canvasH };
+}
+
+function _applyRenderScale() {
+  const vw = Math.max(1, properties.viewportWidth || window.innerWidth || 1);
+  const vh = Math.max(1, properties.viewportHeight || window.innerHeight || 1);
+  const { w, h, canvasW, canvasH } = _computeRenderDimensions(vw, vh);
+
+  properties.width = w;
+  properties.height = h;
+  properties.resolution.set(w, h);
+
+  if (properties.renderer && properties.canvas && properties.camera) {
+    properties.renderer.setSize(canvasW, canvasH, false);
+    properties.camera.aspect = w / h;
+    properties.camera.updateProjectionMatrix();
+
+    postprocessing.setSize(w, h);
+    screenPaint.resize(w, h);
+    cameraControls.resize(w, h);
+    visuals.resize(w, h);
+  }
+}
+
 function _onResize() {
   properties.isResizing = true;
 
@@ -101,19 +148,7 @@ function _onResize() {
 
   document.documentElement.style.setProperty('--vh', `${vh * 0.01}px`);
 
-  const upScale = settings.UP_SCALE || 1;
-  let rawW = vw * settings.DPR;
-  let rawH = vh * settings.DPR;
-
-  if (settings.USE_PIXEL_LIMIT === true && rawW * rawH > settings.MAX_PIXEL_COUNT) {
-    const aspect = rawW / Math.max(1, rawH);
-    rawH = Math.sqrt(settings.MAX_PIXEL_COUNT / Math.max(1e-4, aspect));
-    rawW = Math.ceil(rawH * aspect);
-    rawH = Math.ceil(rawH);
-  }
-
-  const w = Math.max(1, Math.ceil(rawW / upScale));
-  const h = Math.max(1, Math.ceil(rawH / upScale));
+  const { w, h, canvasW, canvasH } = _computeRenderDimensions(vw, vh);
 
   properties.width = w;
   properties.height = h;
@@ -125,7 +160,7 @@ function _onResize() {
   ui.resize(vw, vh);
 
   if (properties.renderer && properties.canvas && properties.camera) {
-    properties.renderer.setSize(w, h, false);
+    properties.renderer.setSize(canvasW, canvasH, false);
     properties.canvas.style.width = `${vw}px`;
     properties.canvas.style.height = `${vh}px`;
     properties.camera.aspect = w / h;
@@ -182,6 +217,8 @@ function start() {
 }
 
 function update(dt) {
+  perfMonitor.beginFrame(properties.renderer);
+
   input.update(dt);
   scrollManager.update(dt);
   homePage.update(dt);
@@ -219,6 +256,10 @@ function loop(timestamp) {
   if (_needsResize) {
     _onResize();
     _needsResize = false;
+    _needsScaleUpdate = false;
+  } else if (_needsScaleUpdate) {
+    _applyRenderScale();
+    _needsScaleUpdate = false;
   }
 
   if (properties.hasStarted) {
@@ -269,7 +310,7 @@ function bootstrap() {
   perfMonitor.init({
     renderer: properties.renderer,
     onQualityChange: () => {
-      _needsResize = true;
+      _needsScaleUpdate = true;
     }
   });
 
@@ -323,6 +364,10 @@ function bootstrap() {
       if (_needsResize) {
         _onResize();
         _needsResize = false;
+        _needsScaleUpdate = false;
+      } else if (_needsScaleUpdate) {
+        _applyRenderScale();
+        _needsScaleUpdate = false;
       }
       if (properties.hasStarted) {
         properties.startTime += safeDt;

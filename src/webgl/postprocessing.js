@@ -3,7 +3,6 @@ import {
   DepthStencilFormat,
   DepthTexture,
   HalfFloatType,
-  LinearFilter,
   Matrix4,
   NearestFilter,
   NoBlending,
@@ -48,7 +47,7 @@ class PostEffect {
     if (this.material.uniforms && this.material.uniforms.u_texture) {
       this.material.uniforms.u_texture.value = postproc.fromTexture;
     }
-    fboHelper.render(this.material, toScreen ? null : postproc.toRenderTarget);
+    fboHelper.render(this.material, toScreen ? null : postproc.toRenderTarget, !toScreen);
     postproc.swap();
   }
 }
@@ -163,8 +162,8 @@ class PostProfile {
     this.tintOpacity = 0.07;
     this.blurRatio = 0;
 
-    // FSR Upscaler
-    this.upscalerSharpness = 1.0;
+    // FSR Upscaler (AMD RCAS: 0.45 yields crisp, artifact-free edge reconstruction)
+    this.upscalerSharpness = 0.45;
   }
 
   copy(source) {
@@ -277,102 +276,140 @@ void main() {
 `;
 
 const BOKEH_SIM_FRAG = `
-#if QUALITY == 0
-const int kSampleCount = 16;
-vec2 kDiskKernel[kSampleCount];
-void initKernel() {
-  kDiskKernel[0] = vec2(0.0, 0.0);
-  kDiskKernel[1] = vec2(0.54545456, 0.0);
-  kDiskKernel[2] = vec2(0.16855472, 0.5187581);
-  kDiskKernel[3] = vec2(-0.44128203, 0.3206101);
-  kDiskKernel[4] = vec2(-0.44128197, -0.3206102);
-  kDiskKernel[5] = vec2(0.1685548, -0.5187581);
-  kDiskKernel[6] = vec2(1.0, 0.0);
-  kDiskKernel[7] = vec2(0.809017, 0.58778524);
-  kDiskKernel[8] = vec2(0.30901697, 0.95105654);
-  kDiskKernel[9] = vec2(-0.30901703, 0.9510565);
-  kDiskKernel[10] = vec2(-0.80901706, 0.5877852);
-  kDiskKernel[11] = vec2(-1.0, 0.0);
-  kDiskKernel[12] = vec2(-0.80901694, -0.58778536);
-  kDiskKernel[13] = vec2(-0.30901664, -0.9510566);
-  kDiskKernel[14] = vec2(0.30901712, -0.9510565);
-  kDiskKernel[15] = vec2(0.80901694, -0.5877853);
-}
-#else
-const int kSampleCount = 22;
-vec2 kDiskKernel[kSampleCount];
-void initKernel() {
-  kDiskKernel[0] = vec2(0.0, 0.0);
-  kDiskKernel[1] = vec2(0.53333336, 0.0);
-  kDiskKernel[2] = vec2(0.3325279, 0.4169768);
-  kDiskKernel[3] = vec2(-0.11867785, 0.5199616);
-  kDiskKernel[4] = vec2(-0.48051673, 0.2314047);
-  kDiskKernel[5] = vec2(-0.48051673, -0.23140468);
-  kDiskKernel[6] = vec2(-0.11867763, -0.51996166);
-  kDiskKernel[7] = vec2(0.33252785, -0.4169769);
-  kDiskKernel[8] = vec2(1.0, 0.0);
-  kDiskKernel[9] = vec2(0.90096885, 0.43388376);
-  kDiskKernel[10] = vec2(0.6234898, 0.7818315);
-  kDiskKernel[11] = vec2(0.22252098, 0.9749279);
-  kDiskKernel[12] = vec2(-0.22252095, 0.9749279);
-  kDiskKernel[13] = vec2(-0.62349, 0.7818314);
-  kDiskKernel[14] = vec2(-0.90096885, 0.43388382);
-  kDiskKernel[15] = vec2(-1.0, 0.0);
-  kDiskKernel[16] = vec2(-0.90096885, -0.43388376);
-  kDiskKernel[17] = vec2(-0.6234896, -0.7818316);
-  kDiskKernel[18] = vec2(-0.22252055, -0.974928);
-  kDiskKernel[19] = vec2(0.2225215, -0.9749278);
-  kDiskKernel[20] = vec2(0.6234897, -0.7818316);
-  kDiskKernel[21] = vec2(0.90096885, -0.43388376);
-}
-#endif
-
 uniform sampler2D u_cocTexture;
 uniform vec2 u_cocTexelSize;
 uniform float u_rcpAspect;
 uniform float u_maxCoC;
 varying vec2 v_uv;
 
-void main() {
-  initKernel();
-  vec4 samp0 = texture2D(u_cocTexture, v_uv);
+vec4 fetchCoC(vec2 uv) {
+  vec4 s = texture2D(u_cocTexture, uv);
   #ifndef USE_FLOAT
-  samp0 = samp0 * 2.0 - 1.0;
-  samp0 = sign(samp0) * samp0 * samp0;
+  s = s * 2.0 - 1.0;
+  s = sign(s) * s * s;
   #endif
+  return s;
+}
+
+void accumSample(
+  vec4 samp,
+  float centerCoC,
+  float dist,
+  float invMargin,
+  float texelY,
+  inout vec4 bgAcc,
+  inout vec4 fgAcc
+) {
+  float bgCoC = max(min(centerCoC, samp.a), 0.0);
+  float bgWeight = clamp((bgCoC - dist) * invMargin + 1.0, 0.0, 1.0);
+  float fgWeight = clamp((-samp.a - dist) * invMargin + 1.0, 0.0, 1.0);
+  fgWeight *= step(texelY, -samp.a);
+  bgAcc += vec4(samp.rgb, 1.0) * bgWeight;
+  fgAcc += vec4(samp.rgb, 1.0) * fgWeight;
+}
+
+void main() {
+  float texelY = u_cocTexelSize.y;
+  float margin = max(texelY * 2.0, 1e-5);
+  float invMargin = 1.0 / margin;
+  vec2 scale = vec2(u_maxCoC * u_rcpAspect, u_maxCoC);
+
+  vec4 samp0 = fetchCoC(v_uv);
+  float centerCoC = samp0.a;
 
   vec4 bgAcc = vec4(0.0);
   vec4 fgAcc = vec4(0.0);
-  float margin = max(u_cocTexelSize.y * 2.0, 1e-5);
+  accumSample(samp0, centerCoC, 0.0, invMargin, texelY, bgAcc, fgAcc);
 
-  for (int si = 0; si < kSampleCount; si++) {
-    vec2 disp = kDiskKernel[si] * u_maxCoC;
-    float dist = length(disp);
-    vec2 duv = vec2(disp.x * u_rcpAspect, disp.y);
-    vec4 samp = texture2D(u_cocTexture, v_uv + duv);
-    #ifndef USE_FLOAT
-    samp = samp * 2.0 - 1.0;
-    samp = sign(samp) * samp * samp;
-    #endif
+  float rOuter = u_maxCoC;
+  float outerGate = rOuter - margin;
+  float maxFgInner = 0.0;
+  float maxFgOuter = 0.0;
+  vec4 s;
 
-    float bgCoC = max(min(samp0.a, samp.a), 0.0);
-    float bgWeight = clamp((bgCoC - dist + margin) / margin, 0.0, 1.0);
-    float fgWeight = clamp((-samp.a - dist + margin) / margin, 0.0, 1.0);
-    fgWeight *= step(u_cocTexelSize.y, -samp.a);
+#if QUALITY == 0
+  const float kSampleCountF = 16.0;
+  float rInner = 0.54545456 * u_maxCoC;
 
-    bgAcc += vec4(samp.rgb, 1.0) * bgWeight;
-    fgAcc += vec4(samp.rgb, 1.0) * fgWeight;
+  // Inner ring (5 taps)
+  s = fetchCoC(v_uv + vec2(0.54545456, 0.0) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(0.16855472, 0.5187581) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.44128203, 0.3206101) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.44128197, -0.3206102) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(0.1685548, -0.5187581) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+
+  // Outer cardinal probes (4 taps)
+  s = fetchCoC(v_uv + vec2(1.0, 0.0) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(0.30901697, 0.95105654) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-1.0, 0.0) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.30901664, -0.9510566) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+
+  // Fast-path 1: sharp in-focus region with no foreground bleed
+  if (abs(centerCoC) <= texelY && max(maxFgInner, maxFgOuter) <= texelY) {
+    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
   }
+
+  // Remaining outer ring (6 taps) only when outer ring can contribute to bg or fg
+  if (centerCoC > outerGate || max(maxFgInner, maxFgOuter) > outerGate) {
+    s = fetchCoC(v_uv + vec2(0.809017, 0.58778524) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.30901703, 0.9510565) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.80901706, 0.5877852) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.80901694, -0.58778536) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.30901712, -0.9510565) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.80901694, -0.5877853) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  }
+#else
+  const float kSampleCountF = 22.0;
+  float rInner = 0.53333336 * u_maxCoC;
+
+  // Stage 1: 4 inner + 4 outer compass probes (exact kernel samples, zero wasted fetches)
+  s = fetchCoC(v_uv + vec2(0.53333336, 0.0) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.11867785, 0.5199616) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.48051673, -0.23140468) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(0.33252785, -0.4169769) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+
+  s = fetchCoC(v_uv + vec2(1.0, 0.0) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(0.22252098, 0.9749279) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-1.0, 0.0) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.22252055, -0.974928) * scale); maxFgOuter = max(maxFgOuter, -s.a); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+
+  // Fast-path 1: sharp in-focus region with no foreground bleed (9 taps instead of 23)
+  if (abs(centerCoC) <= texelY && max(maxFgInner, maxFgOuter) <= texelY) {
+    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  // Stage 2: remaining 3 inner taps
+  s = fetchCoC(v_uv + vec2(0.3325279, 0.4169768) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.48051673, 0.2314047) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+  s = fetchCoC(v_uv + vec2(-0.11867763, -0.51996166) * scale); maxFgInner = max(maxFgInner, -s.a); accumSample(s, centerCoC, rInner, invMargin, texelY, bgAcc, fgAcc);
+
+  // Stage 3: remaining 10 outer taps only when outer ring can contribute to bg or fg (12 vs 22 taps)
+  if (centerCoC > outerGate || max(maxFgInner, maxFgOuter) > outerGate) {
+    s = fetchCoC(v_uv + vec2(0.90096885, 0.43388376) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.6234898, 0.7818315) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.22252095, 0.9749279) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.62349, 0.7818314) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.90096885, 0.43388382) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.90096885, -0.43388376) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(-0.6234896, -0.7818316) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.2225215, -0.9749278) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.6234897, -0.7818316) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+    s = fetchCoC(v_uv + vec2(0.90096885, -0.43388376) * scale); accumSample(s, centerCoC, rOuter, invMargin, texelY, bgAcc, fgAcc);
+  }
+#endif
 
   bgAcc.rgb /= bgAcc.a + step(bgAcc.a, 0.0);
   fgAcc.rgb /= fgAcc.a + step(fgAcc.a, 0.0);
-  bgAcc.a = smoothstep(u_cocTexelSize.y, u_cocTexelSize.y * 2.0, samp0.a);
-  fgAcc.a *= 3.14159265359 / float(kSampleCount);
+  bgAcc.a = smoothstep(texelY, texelY * 2.0, centerCoC);
+  fgAcc.a *= 3.14159265359 / kSampleCountF;
 
-  vec3 rgb = vec3(0.0);
-  rgb = mix(rgb, bgAcc.rgb, clamp(bgAcc.a, 0.0, 1.0));
-  rgb = mix(rgb, fgAcc.rgb, clamp(fgAcc.a, 0.0, 1.0));
-  float alpha = (1.0 - clamp(bgAcc.a, 0.0, 1.0)) * (1.0 - clamp(fgAcc.a, 0.0, 1.0));
+  float bgA = clamp(bgAcc.a, 0.0, 1.0);
+  float fgA = clamp(fgAcc.a, 0.0, 1.0);
+  vec3 rgb = mix(vec3(0.0), bgAcc.rgb, bgA);
+  rgb = mix(rgb, fgAcc.rgb, fgA);
+  float alpha = (1.0 - bgA) * (1.0 - fgA);
   gl_FragColor = vec4(rgb, alpha);
 }
 `;
@@ -508,7 +545,7 @@ class Bokeh extends PostEffect {
   }
 
   needsRender() {
-    return this.amount > 0;
+    return this.amount > 0.002;
   }
 
   _calculateFocalLength(fovRad, filmHeight) {
@@ -582,23 +619,17 @@ class Bokeh extends PostEffect {
     this.sharedUniforms.u_rcpMaxCoC.value = 1 / Math.max(maxCoC, 1e-5);
     this.sharedUniforms.u_rcpAspect.value = h / Math.max(1, w);
 
-    postproc.fromTexture.minFilter = NearestFilter;
-    postproc.fromTexture.magFilter = NearestFilter;
-
     this.cocMaterial.uniforms.u_hashNoise.value =
       (this.cocMaterial.uniforms.u_hashNoise.value + 1.2415) % 100;
     this.cocMaterial.uniforms.u_texture.value = postproc.fromTexture;
-    fboHelper.render(this.cocMaterial, this.rt1);
-
-    postproc.fromTexture.minFilter = LinearFilter;
-    postproc.fromTexture.magFilter = LinearFilter;
+    fboHelper.render(this.cocMaterial, this.rt1, true);
 
     this.simMaterial.uniforms.u_cocTexture.value = this.rt1.texture;
-    fboHelper.render(this.simMaterial, this.rt2);
+    fboHelper.render(this.simMaterial, this.rt2, true);
 
     if (this.useAdditionalBlur) {
       this.blurMaterial.uniforms.u_bokehTexture.value = this.rt2.texture;
-      fboHelper.render(this.blurMaterial, this.rt3);
+      fboHelper.render(this.blurMaterial, this.rt3, true);
     }
 
     this.material.uniforms.u_blurTexture.value = this.useAdditionalBlur
@@ -646,21 +677,24 @@ void main() {
 
   #ifdef USE_HALO
   vec2 toCenter = (uv - 0.5) * u_aspect;
-  vec2 ghostUv = 1.0 - (toCenter + 0.5);
-  vec2 ghostVec = vec2(0.5) - ghostUv;
-  float ghostLen = length(ghostVec);
-  vec2 direction = ghostLen > 1e-5 ? (ghostVec / ghostLen) : vec2(0.0, 1.0);
-  vec2 haloVec = direction * u_haloWidth;
-  vec3 distortion = vec3(-u_texelSize.x, 0.0, u_texelSize.x) * u_haloRGBShift;
-  float zoomBlurRatio = fract(atan(toCenter.y, toCenter.x + 1e-6) * 40.0) * 0.05 + 0.95;
-  ghostUv *= zoomBlurRatio;
-  vec2 haloUv = ghostUv + haloVec;
-  vec3 halo = (
-    texture2D(u_texture, haloUv + direction * distortion.r).rgb * u_haloLeftColor +
-    texture2D(u_texture, haloUv + direction * distortion.g).rgb * u_haloMidColor +
-    texture2D(u_texture, haloUv + direction * distortion.b).rgb * u_haloRightColor
-  ) * u_haloStrength * smoothstep(u_haloMaskInner, u_haloMaskOuter, length(toCenter));
-  gl_FragColor.rgb += halo;
+  float haloMask = u_haloStrength * smoothstep(u_haloMaskInner, u_haloMaskOuter, length(toCenter));
+  if (haloMask > 0.0001) {
+    vec2 ghostUv = 1.0 - (toCenter + 0.5);
+    vec2 ghostVec = vec2(0.5) - ghostUv;
+    float ghostLen = length(ghostVec);
+    vec2 direction = ghostLen > 1e-5 ? (ghostVec / ghostLen) : vec2(0.0, 1.0);
+    vec2 haloVec = direction * u_haloWidth;
+    vec3 distortion = vec3(-u_texelSize.x, 0.0, u_texelSize.x) * u_haloRGBShift;
+    float zoomBlurRatio = fract(atan(toCenter.y, toCenter.x + 1e-6) * 40.0) * 0.05 + 0.95;
+    ghostUv *= zoomBlurRatio;
+    vec2 haloUv = ghostUv + haloVec;
+    vec3 halo = (
+      texture2D(u_texture, haloUv + direction * distortion.r).rgb * u_haloLeftColor +
+      texture2D(u_texture, haloUv + direction * distortion.g).rgb * u_haloMidColor +
+      texture2D(u_texture, haloUv + direction * distortion.b).rgb * u_haloRightColor
+    ) * haloMask;
+    gl_FragColor.rgb += halo;
+  }
   #endif
 }
 `;
@@ -668,28 +702,21 @@ void main() {
 const BLOOM_GAUSS_BLUR_FRAG = `
 varying vec2 v_uv;
 uniform sampler2D u_texture;
-uniform vec2 u_resolution;
-uniform vec2 u_direction;
-
-float gaussianPdf(in float x, in float sigma) {
-  return 0.39894 * exp(-0.5 * x * x / (sigma * sigma)) / sigma;
-}
+uniform vec2 u_invResolutionDir;
+uniform float u_centerWeight;
+uniform float u_offsets[PAIR_COUNT];
+uniform float u_weights[PAIR_COUNT];
 
 void main() {
-  vec2 invSize = 1.0 / max(u_resolution, vec2(1.0));
-  float fSigma = float(SIGMA);
-  float weightSum = gaussianPdf(0.0, fSigma);
-  vec3 diffuseSum = texture2D(u_texture, v_uv).rgb * weightSum;
-  for (int i = 1; i < KERNEL_RADIUS; i++) {
-    float x = float(i);
-    float w = gaussianPdf(x, fSigma);
-    vec2 uvOffset = u_direction * invSize * x;
-    vec3 sample1 = texture2D(u_texture, v_uv + uvOffset).rgb;
-    vec3 sample2 = texture2D(u_texture, v_uv - uvOffset).rgb;
-    diffuseSum += (sample1 + sample2) * w;
-    weightSum += 2.0 * w;
+  vec3 diffuseSum = texture2D(u_texture, v_uv).rgb * u_centerWeight;
+  for (int i = 0; i < PAIR_COUNT; i++) {
+    vec2 uvOffset = u_invResolutionDir * u_offsets[i];
+    diffuseSum += (
+      texture2D(u_texture, v_uv + uvOffset).rgb +
+      texture2D(u_texture, v_uv - uvOffset).rgb
+    ) * u_weights[i];
   }
-  gl_FragColor = vec4(diffuseSum / weightSum, 1.0);
+  gl_FragColor = vec4(diffuseSum, 1.0);
 }
 `;
 
@@ -778,8 +805,11 @@ class Bloom extends PostEffect {
     this.renderTargetsHorizontal = [];
     this.renderTargetsVertical = [];
     this.blurMaterials = [];
-    this.directionX = new Vector2(1, 0);
-    this.directionY = new Vector2(0, 1);
+    this._invResX = [];
+    this._invResY = [];
+    this._cachedHaloLeftHex = '';
+    this._cachedHaloMidHex = '';
+    this._cachedHaloRightHex = '';
     this._prevUseHalo = null;
   }
 
@@ -811,20 +841,51 @@ class Bloom extends PostEffect {
       fragmentShader: BLOOM_HIGHPASS_FRAG
     });
 
+    const gaussianPdf = (x, sigma) =>
+      (0.39894 * Math.exp((-0.5 * x * x) / (sigma * sigma))) / sigma;
+
     for (let i = 0; i < this.ITERATION; i++) {
       this.renderTargetsHorizontal.push(fboHelper.createRenderTarget(1, 1, false, rtType));
       this.renderTargetsVertical.push(fboHelper.createRenderTarget(1, 1, false, rtType));
+      this._invResX.push(new Vector2(1, 0));
+      this._invResY.push(new Vector2(0, 1));
+
+      // Hardware bilinear tap-pairing: halves texture fetches & eliminates per-pixel exp()
       const kernel = 3 + i * 2;
+      const sigma = kernel;
+      const pairCount = (kernel - 1) >> 1;
+      const rawCenter = gaussianPdf(0, sigma);
+      const offsets = new Array(pairCount);
+      const weights = new Array(pairCount);
+      let weightSum = rawCenter;
+
+      for (let k = 0; k < pairCount; k++) {
+        const x1 = k * 2 + 1;
+        const x2 = k * 2 + 2;
+        const w1 = gaussianPdf(x1, sigma);
+        const w2 = gaussianPdf(x2, sigma);
+        const wPair = w1 + w2;
+        offsets[k] = (x1 * w1 + x2 * w2) / wPair;
+        weights[k] = wPair;
+        weightSum += 2 * wPair;
+      }
+
+      const centerWeight = rawCenter / weightSum;
+      for (let k = 0; k < pairCount; k++) {
+        weights[k] /= weightSum;
+      }
+
       this.blurMaterials[i] = fboHelper.createRawShaderMaterial({
         uniforms: {
           u_texture: { value: null },
-          u_resolution: { value: new Vector2(1, 1) },
-          u_direction: { value: new Vector2(1, 0) }
+          u_invResolutionDir: { value: this._invResX[i] },
+          u_centerWeight: { value: centerWeight },
+          u_offsets: { value: offsets },
+          u_weights: { value: weights }
         },
         fragmentShader: BLOOM_GAUSS_BLUR_FRAG,
         defines: {
-          KERNEL_RADIUS: kernel,
-          SIGMA: kernel
+          PAIR_COUNT: pairCount
         }
       });
     }
@@ -858,7 +919,7 @@ class Bloom extends PostEffect {
   }
 
   needsRender() {
-    return this.amount > 0;
+    return this.amount > 0.001;
   }
 
   render(postproc, toScreen = false) {
@@ -877,7 +938,8 @@ class Bloom extends PostEffect {
       for (let i = 0; i < this.ITERATION; i++) {
         this.renderTargetsHorizontal[i].setSize(bw, bh);
         this.renderTargetsVertical[i].setSize(bw, bh);
-        this.blurMaterials[i].uniforms.u_resolution.value.set(bw, bh);
+        this._invResX[i].set(1 / Math.max(1, bw), 0);
+        this._invResY[i].set(0, 1 / Math.max(1, bh));
         bw = Math.max(1, Math.ceil(bw / 2));
         bh = Math.max(1, Math.ceil(bh / 2));
       }
@@ -892,21 +954,30 @@ class Bloom extends PostEffect {
     hpUniforms.u_haloWidth.value = this.haloWidth;
     hpUniforms.u_haloRGBShift.value = this.haloRGBShift * w;
 
-    const cL = this.haloLeftColor.setStyle(this.haloLeftColorHex);
-    const cM = this.haloMidColor.setStyle(this.haloMidColorHex);
-    const cR = this.haloRightColor.setStyle(this.haloRightColorHex);
-    const sumR = cL.r + cM.r + cR.r;
-    const sumG = cL.g + cM.g + cR.g;
-    const sumB = cL.b + cM.b + cR.b;
-    cL.r = sumR ? cL.r / sumR : 1;
-    cL.g = sumG ? cL.g / sumG : 0;
-    cL.b = sumB ? cL.b / sumB : 0;
-    cM.r = sumR ? cM.r / sumR : 0;
-    cM.g = sumG ? cM.g / sumG : 1;
-    cM.b = sumB ? cM.b / sumB : 0;
-    cR.r = sumR ? cR.r / sumR : 0;
-    cR.g = sumG ? cR.g / sumG : 0;
-    cR.b = sumB ? cR.b / sumB : 1;
+    if (
+      this._cachedHaloLeftHex !== this.haloLeftColorHex ||
+      this._cachedHaloMidHex !== this.haloMidColorHex ||
+      this._cachedHaloRightHex !== this.haloRightColorHex
+    ) {
+      this._cachedHaloLeftHex = this.haloLeftColorHex;
+      this._cachedHaloMidHex = this.haloMidColorHex;
+      this._cachedHaloRightHex = this.haloRightColorHex;
+      const cL = this.haloLeftColor.setStyle(this.haloLeftColorHex);
+      const cM = this.haloMidColor.setStyle(this.haloMidColorHex);
+      const cR = this.haloRightColor.setStyle(this.haloRightColorHex);
+      const sumR = cL.r + cM.r + cR.r;
+      const sumG = cL.g + cM.g + cR.g;
+      const sumB = cL.b + cM.b + cR.b;
+      cL.r = sumR ? cL.r / sumR : 1;
+      cL.g = sumG ? cL.g / sumG : 0;
+      cL.b = sumB ? cL.b / sumB : 0;
+      cM.r = sumR ? cM.r / sumR : 0;
+      cM.g = sumG ? cM.g / sumG : 1;
+      cM.b = sumB ? cM.b / sumB : 0;
+      cR.r = sumR ? cR.r / sumR : 0;
+      cR.g = sumG ? cR.g / sumG : 0;
+      cR.b = sumB ? cR.b / sumB : 1;
+    }
 
     hpUniforms.u_haloStrength.value = this.haloStrength;
     hpUniforms.u_haloMaskInner.value = this.haloMaskInner;
@@ -916,7 +987,7 @@ class Bloom extends PostEffect {
     const diagScale = (h / Math.max(1, Math.hypot(w, h))) * 2;
     hpUniforms.u_aspect.value.set((w / Math.max(1, h)) * diagScale, diagScale);
 
-    const useHalo = this.haloStrength > 0;
+    const useHalo = this.haloStrength > 0.0005;
     if (this._prevUseHalo !== useHalo) {
       if (useHalo) {
         this.highPassMaterial.defines.USE_HALO = 1;
@@ -928,18 +999,18 @@ class Bloom extends PostEffect {
     }
 
     this.material.uniforms.u_saturation.value = this.saturation;
-    fboHelper.render(this.highPassMaterial, this.highPassRenderTarget);
+    fboHelper.render(this.highPassMaterial, this.highPassRenderTarget, true);
 
     let inputRT = this.highPassRenderTarget;
     for (let i = 0; i < this.ITERATION; i++) {
       const blurMat = this.blurMaterials[i];
       blurMat.uniforms.u_texture.value = inputRT.texture;
-      blurMat.uniforms.u_direction.value = this.directionX;
-      fboHelper.render(blurMat, this.renderTargetsHorizontal[i]);
+      blurMat.uniforms.u_invResolutionDir.value = this._invResX[i];
+      fboHelper.render(blurMat, this.renderTargetsHorizontal[i], true);
 
       blurMat.uniforms.u_texture.value = this.renderTargetsHorizontal[i].texture;
-      blurMat.uniforms.u_direction.value = this.directionY;
-      fboHelper.render(blurMat, this.renderTargetsVertical[i]);
+      blurMat.uniforms.u_invResolutionDir.value = this._invResY[i];
+      fboHelper.render(blurMat, this.renderTargetsVertical[i], true);
 
       inputRT = this.renderTargetsVertical[i];
     }
@@ -948,7 +1019,7 @@ class Bloom extends PostEffect {
       const levelRatio = (this.ITERATION - i) / this.ITERATION;
       this.material.uniforms.u_bloomWeights.value[i] =
         (this.amount * (levelRatio + (1.2 - levelRatio * 2) * this.radius)) /
-        Math.pow(2, this.ITERATION - i - 1);
+        (1 << (this.ITERATION - i - 1));
     }
 
     super.render(postproc, toScreen);
@@ -974,6 +1045,10 @@ void main() {
   vec2 xy = (v_uv * 2.0 - 1.0 - u_center) * vec2(u_aspect, 1.0);
   float t = smoothstep(u_fromRadius, u_toRadius, length(xy));
   float strength = mix(u_fromStrength, u_toStrength, t) * u_amount;
+  if (abs(strength) < 0.001) {
+    gl_FragColor = texture2D(u_texture, v_uv);
+    return;
+  }
   vec2 offset = u_delta * strength;
 
   vec4 color = texture2D(u_texture, v_uv) * 0.1633;
@@ -1026,7 +1101,7 @@ class RadialBlur extends PostEffect {
   }
 
   needsRender() {
-    return this.amount > 0;
+    return this.amount > 0.001;
   }
 
   render(postproc, toScreen = false) {
@@ -1043,7 +1118,9 @@ class RadialBlur extends PostEffect {
     u.u_amount.value = this.amount;
 
     u.u_delta.value.set(step / w, 0);
-    super.render(postproc, false);
+    u.u_texture.value = postproc.fromTexture;
+    fboHelper.render(this.material, postproc.toRenderTarget, true);
+    postproc.swap();
 
     u.u_delta.value.set(0, step / h);
     super.render(postproc, toScreen);
@@ -1067,9 +1144,14 @@ varying vec2 v_uv;
 #include <getBlueNoise>
 
 void main() {
-  vec3 bnoise = getBlueNoise(gl_FragCoord.xy + vec2(17.0, 29.0));
   vec4 data = texture2D(u_screenPaintTexture, v_uv);
   float weight = (data.z + data.w) * 0.5;
+  if (weight < 0.0005) {
+    gl_FragColor = texture2D(u_texture, v_uv);
+    return;
+  }
+
+  vec3 bnoise = getBlueNoise(gl_FragCoord.xy + vec2(17.0, 29.0));
   vec2 vel = (0.5 - data.xy - 0.001) * 2.0 * weight;
 
   vec4 color = vec4(0.0);
@@ -1126,7 +1208,7 @@ class ScreenPaintDistortion extends PostEffect {
   }
 
   needsRender() {
-    return this.amount > 0;
+    return this.amount > 0.001;
   }
 
   render(postproc, toScreen = false) {
@@ -1146,23 +1228,26 @@ class ScreenPaintDistortion extends PostEffect {
 const CAMERA_MOTION_BLUR_FRAG = `
 uniform sampler2D u_texture;
 uniform sampler2D u_depthTexture;
-uniform mat4 u_projectionViewInverseMatrix;
-uniform mat4 u_prevProjectionViewMatrix;
+uniform mat4 u_reprojectionMatrix;
 uniform float u_amount;
 varying vec2 v_uv;
 
 #include <getBlueNoise>
 
 void main() {
-  vec3 bnoise = getBlueNoise(gl_FragCoord.xy);
   float depth = texture2D(u_depthTexture, v_uv).r;
   vec4 ndc = vec4(v_uv.xy * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-  vec4 worldPos = u_projectionViewInverseMatrix * ndc;
-  vec4 prevPos = u_prevProjectionViewMatrix * worldPos;
+  vec4 prevPos = u_reprojectionMatrix * ndc;
   prevPos /= max(abs(prevPos.w), 1e-5) * (prevPos.w < 0.0 ? -1.0 : 1.0);
   prevPos.xy = prevPos.xy * 0.5 + 0.5;
 
   vec2 velocity = clamp((prevPos.xy - v_uv) * u_amount, vec2(-0.08), vec2(0.08)) / 9.0;
+  if (dot(velocity, velocity) < 1e-10) {
+    gl_FragColor = texture2D(u_texture, v_uv);
+    return;
+  }
+
+  vec3 bnoise = getBlueNoise(gl_FragCoord.xy);
   vec2 uv = v_uv + bnoise.xy * velocity;
 
   vec4 color = vec4(0.0);
@@ -1173,6 +1258,15 @@ void main() {
   gl_FragColor = color / 9.0;
 }
 `;
+
+// Pre-allocated NDC probe points (x, y, z) to detect sub-pixel camera motion without heap allocations
+const MOTION_PROBE_COORDS = new Float32Array([
+  0.0, 0.0, 0.995,
+  -1.0, -1.0, 0.95,
+  1.0, 1.0, 0.95,
+  -1.0, 1.0, 0.8,
+  1.0, -1.0, 0.8
+]);
 
 class CameraMotionBlur extends PostEffect {
   constructor() {
@@ -1185,6 +1279,9 @@ class CameraMotionBlur extends PostEffect {
     this.projectionViewMatrix = new Matrix4();
     this.prevProjectionViewMatrix = new Matrix4();
     this.projectionViewInverseMatrix = new Matrix4();
+    this._nextProjectionViewMatrix = new Matrix4();
+    this._reprojectionMatrix = new Matrix4();
+    this._matricesPrepared = false;
   }
 
   init(opts) {
@@ -1196,8 +1293,7 @@ class CameraMotionBlur extends PostEffect {
           u_texture: { value: null },
           u_depthTexture: { value: null },
           u_amount: { value: 1 },
-          u_projectionViewInverseMatrix: { value: this.projectionViewInverseMatrix },
-          u_prevProjectionViewMatrix: { value: this.prevProjectionViewMatrix }
+          u_reprojectionMatrix: { value: this._reprojectionMatrix }
         },
         blueNoise.sharedUniforms
       ),
@@ -1205,10 +1301,77 @@ class CameraMotionBlur extends PostEffect {
     });
   }
 
-  needsRender() {
-    const active = this.amount > 0;
-    this.needsSync = !active;
-    return active;
+  _hasVisibleCameraMotion(maxDim) {
+    const m = this._reprojectionMatrix.elements;
+    const uvThreshold = 0.75 / Math.max(1, maxDim);
+    const amount = this.amount;
+
+    for (let i = 0; i < MOTION_PROBE_COORDS.length; i += 3) {
+      const x = MOTION_PROBE_COORDS[i];
+      const y = MOTION_PROBE_COORDS[i + 1];
+      const z = MOTION_PROBE_COORDS[i + 2];
+
+      const px = m[0] * x + m[4] * y + m[8] * z + m[12];
+      const py = m[1] * x + m[5] * y + m[9] * z + m[13];
+      const pw = m[3] * x + m[7] * y + m[11] * z + m[15];
+      const invW = 1 / (Math.max(Math.abs(pw), 1e-5) * (pw < 0 ? -1 : 1));
+
+      const dx = Math.abs((px * invW - x) * 0.5) * amount;
+      const dy = Math.abs((py * invW - y) * 0.5) * amount;
+      if (dx >= uvThreshold || dy >= uvThreshold) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  needsRender(postproc = null) {
+    this._matricesPrepared = false;
+    if (this.amount <= 0.002) {
+      this.needsSync = true;
+      return false;
+    }
+
+    const cam = postproc && postproc.camera;
+    if (!cam) return true;
+
+    this._nextProjectionViewMatrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+
+    if (this.needsSync || postproc.hasSizeChanged) {
+      this.projectionViewMatrix.copy(this._nextProjectionViewMatrix);
+      this.prevProjectionViewMatrix.copy(this._nextProjectionViewMatrix);
+      this.projectionViewInverseMatrix.copy(this.projectionViewMatrix).invert();
+      this._reprojectionMatrix.identity();
+      this.needsSync = false;
+      return false;
+    }
+
+    // Fast element-wise equality check before matrix inversion
+    const curE = this._nextProjectionViewMatrix.elements;
+    const prevE = this.projectionViewMatrix.elements;
+    let isIdentical = true;
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(curE[i] - prevE[i]) > 1e-7) {
+        isIdentical = false;
+        break;
+      }
+    }
+
+    this.prevProjectionViewMatrix.copy(this.projectionViewMatrix);
+    this.projectionViewMatrix.copy(this._nextProjectionViewMatrix);
+
+    if (isIdentical) {
+      return false;
+    }
+
+    this.projectionViewInverseMatrix.copy(this.projectionViewMatrix).invert();
+    this._reprojectionMatrix.multiplyMatrices(
+      this.prevProjectionViewMatrix,
+      this.projectionViewInverseMatrix
+    );
+    this._matricesPrepared = true;
+
+    return this._hasVisibleCameraMotion(Math.max(postproc.width, postproc.height));
   }
 
   syncCamera(camera) {
@@ -1219,6 +1382,7 @@ class CameraMotionBlur extends PostEffect {
       this.projectionViewInverseMatrix.copy(this.projectionViewMatrix).invert();
     }
     this.prevProjectionViewMatrix.copy(this.projectionViewMatrix);
+    this._reprojectionMatrix.identity();
   }
 
   render(postproc, toScreen = false) {
@@ -1226,15 +1390,22 @@ class CameraMotionBlur extends PostEffect {
     this.material.uniforms.u_depthTexture = postproc.sharedUniforms.u_sceneDepthTexture;
     this.material.uniforms.u_amount.value = this.amount;
 
-    if (this.needsSync || postproc.hasSizeChanged) {
-      this.syncCamera(cam);
-      this.needsSync = false;
-    } else {
-      this.prevProjectionViewMatrix.copy(this.projectionViewMatrix);
+    if (!this._matricesPrepared) {
+      if (this.needsSync || postproc.hasSizeChanged) {
+        this.syncCamera(cam);
+        this.needsSync = false;
+      } else {
+        this.prevProjectionViewMatrix.copy(this.projectionViewMatrix);
+        this.projectionViewMatrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+        this.projectionViewInverseMatrix.copy(this.projectionViewMatrix).invert();
+        this._reprojectionMatrix.multiplyMatrices(
+          this.prevProjectionViewMatrix,
+          this.projectionViewInverseMatrix
+        );
+      }
     }
 
-    this.projectionViewMatrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-    this.projectionViewInverseMatrix.copy(this.projectionViewMatrix).invert();
+    this._matricesPrepared = false;
     super.render(postproc, toScreen);
   }
 }
@@ -1259,12 +1430,12 @@ vec2 random2(vec2 p) {
   return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453123);
 }
 
-// Euclidean 3x3 Voronoi distances (F1, F2) only — never exposes discontinuous nearestVec
+// Euclidean 3x3 Voronoi distances (F1, F2) only — squared-distance loop (2 sqrt instead of 9)
 vec2 voronoiF1F2(vec2 x, float phase) {
   vec2 n = floor(x);
   vec2 f = fract(x);
-  float f1 = 8.0;
-  float f2 = 8.0;
+  float f1 = 64.0;
+  float f2 = 64.0;
 
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
@@ -1272,17 +1443,17 @@ vec2 voronoiF1F2(vec2 x, float phase) {
       vec2 jitter = random2(n + neighbor);
       jitter = 0.5 + 0.42 * sin(phase + 6.2831853 * jitter);
       vec2 diff = neighbor + jitter - f;
-      float d = length(diff);
-      if (d < f1) {
+      float d2 = dot(diff, diff);
+      if (d2 < f1) {
         f2 = f1;
-        f1 = d;
-      } else if (d < f2) {
-        f2 = d;
+        f1 = d2;
+      } else if (d2 < f2) {
+        f2 = d2;
       }
     }
   }
 
-  return vec2(f1, f2);
+  return vec2(sqrt(f1), sqrt(f2));
 }
 
 // Smooth two-octave rotational domain warp bending cellular bisectors into wide liquid arcs
@@ -1374,7 +1545,7 @@ void main() {
 
   // Subtle lunar specular sheen along tilted C-infinity wave slopes
   vec3 surfNormal = normalize(vec3(-waveNormal.x * 1.40, -waveNormal.y * 1.40, 1.0));
-  vec3 moonDir = normalize(vec3(0.16, 0.58, 0.80));
+  vec3 moonDir = vec3(0.15984, 0.57942, 0.79920);
   vec3 viewDir = normalize(vec3((0.5 - v_uv.x) * 0.45, (0.55 - v_uv.y) * 0.45, 1.0));
   vec3 halfVec = normalize(moonDir + viewDir);
   float lunarSpec = pow(max(dot(surfNormal, halfVec), 0.0), 26.0) * 0.14;
@@ -1432,7 +1603,7 @@ class WaterPass extends PostEffect {
   }
 
   needsRender() {
-    return this.amount > 0;
+    return this.amount > 0.001;
   }
 
   render(postproc, toScreen = false) {
@@ -1563,10 +1734,10 @@ void main() {
   color = mix(color, u_evernetTransitionColor, u_evernetTransition);
 
   // Final Join Rhombus Mask (#060b16) centered at (0.5, 0.5) with soft optical feathering
-  float joinRadius = max(0.0001, (1.0 - u_joinHide) * (u_aspect + 1.45));
-  float dJoin = sdRhombus((v_uv - 0.5) * aspect, vec2(joinRadius));
-  float innerJoin = smoothstep(-0.028, 0.028, dJoin + (bNoise.y - 0.5) * 0.005);
   if (u_joinHide > 0.0) {
+    float joinRadius = max(0.0001, (1.0 - u_joinHide) * (u_aspect + 1.45));
+    float dJoin = sdRhombus((v_uv - 0.5) * aspect, vec2(joinRadius));
+    float innerJoin = smoothstep(-0.028, 0.028, dJoin + (bNoise.y - 0.5) * 0.005);
     vec4 spData = texture2D(u_screenPaintTexture, v_uv);
     float weight = (spData.z + spData.w) * 0.5;
     vec2 vel = (0.5 - spData.xy - 0.001) * 2.0 * weight;
@@ -1726,8 +1897,8 @@ class Final extends PostEffect {
     const blurAmount = Math.max(this.evernetTransition, this.blurRatio);
     u.u_texture.value = postproc.fromTexture;
 
-    if (blurAmount > 0) {
-      fboHelper.render(this.material, postproc.toRenderTarget);
+    if (blurAmount > 0.001) {
+      fboHelper.render(this.material, postproc.toRenderTarget, true);
 
       const quarterBlur = math.smoothstep(0.667, 1.0, blurAmount);
       if (quarterBlur > 0) {
@@ -1920,7 +2091,7 @@ void main() {
   vec3 c;
   vec4 con0, con1, con2, con3;
   FsrEasuCon(con0, con1, con2, con3, u_inResolution, u_inResolution, u_outResolution);
-  FsrEasuF(c, gl_FragCoord.xy, con0, con1, con2, con3);
+  FsrEasuF(c, floor(gl_FragCoord.xy), con0, con1, con2, con3);
   gl_FragColor = vec4(c, 1.0);
 }
 `;
@@ -2014,7 +2185,7 @@ class Fsr {
     }
 
     this._easuMaterial.uniforms.u_texture.value = inTexture;
-    fboHelper.render(this._easuMaterial, this._cacheRenderTarget);
+    fboHelper.render(this._easuMaterial, this._cacheRenderTarget, true);
 
     if (!outTarget && fboHelper.renderer) {
       fboHelper.renderer.setRenderTarget(null);
@@ -2092,10 +2263,16 @@ class Postprocessing {
     this.sceneTexture = null;
 
     this.queue = [];
+    this._activeEffects = [];
     this.hasSizeChanged = true;
     this.useMSAA = false;
     this.useFloatTexture = false;
     this.postProfile = new PostProfile();
+    this._cachedVignetteColorHex = '';
+    this._cachedTintColorHex = '';
+    this._cachedBgColorHex = '';
+    this._cachedClearColorHex = '';
+    this._clearColor = new Color();
 
     this.smaa = null;
     this.bokeh = null;
@@ -2285,15 +2462,24 @@ class Postprocessing {
     if (finalPass) {
       finalPass.vignetteFrom = p.vignetteFrom;
       finalPass.vignetteTo = p.vignetteTo;
-      finalPass.vignetteColor.setStyle(p.vignetteColorHex);
+      if (this._cachedVignetteColorHex !== p.vignetteColorHex) {
+        this._cachedVignetteColorHex = p.vignetteColorHex;
+        finalPass.vignetteColor.setStyle(p.vignetteColorHex);
+      }
       finalPass.saturation = p.saturation;
       finalPass.contrast = p.contrast;
       finalPass.brightness = p.brightness;
-      finalPass.tintColor.setStyle(p.tintColorHex);
+      if (this._cachedTintColorHex !== p.tintColorHex) {
+        this._cachedTintColorHex = p.tintColorHex;
+        finalPass.tintColor.setStyle(p.tintColorHex);
+      }
       finalPass.tintOpacity = p.tintOpacity;
       finalPass.blurRatio = p.blurRatio;
       finalPass.opacity = properties.opacity;
-      finalPass.bgColor.setStyle(properties.bgColorHex);
+      if (this._cachedBgColorHex !== properties.bgColorHex) {
+        this._cachedBgColorHex = properties.bgColorHex;
+        finalPass.bgColor.setStyle(properties.bgColorHex);
+      }
       finalPass.debugAlpha = properties.debugAlpha;
     }
 
@@ -2407,19 +2593,46 @@ class Postprocessing {
     renderer.setRenderTarget(prevTarget);
   }
 
-  _filterQueue(effect) {
-    return Boolean(effect && effect.enabled && effect.needsRender());
-  }
-
   render(scene, camera, toScreen = true) {
     if (!fboHelper.renderer) return;
     this.scene = scene;
     this.camera = camera;
 
-    const activeEffects = this.queue.filter(this._filterQueue);
-    activeEffects.sort((a, b) =>
-      a.renderOrder === b.renderOrder ? 0 : a.renderOrder - b.renderOrder
-    );
+    // Ensure camera world & inverse matrices are fresh before CameraMotionBlur.needsRender()
+    if (camera && camera.matrixAutoUpdate) {
+      camera.updateMatrixWorld();
+    }
+
+    const queue = this.queue;
+    const activeEffects = this._activeEffects;
+    let activeCount = 0;
+    let needsSort = false;
+    let prevOrder = -Infinity;
+
+    for (let i = 0, len = queue.length; i < len; i++) {
+      const effect = queue[i];
+      if (effect && effect.enabled && effect.needsRender(this)) {
+        const order = effect.renderOrder;
+        if (order < prevOrder) needsSort = true;
+        prevOrder = order;
+        activeEffects[activeCount++] = effect;
+      }
+    }
+    activeEffects.length = activeCount;
+
+    if (needsSort && activeCount > 1) {
+      // Zero-allocation stable insertion sort
+      for (let i = 1; i < activeCount; i++) {
+        const cur = activeEffects[i];
+        const curOrder = cur.renderOrder;
+        let j = i - 1;
+        while (j >= 0 && activeEffects[j].renderOrder > curOrder) {
+          activeEffects[j + 1] = activeEffects[j];
+          j--;
+        }
+        activeEffects[j + 1] = cur;
+      }
+    }
 
     const su = this.sharedUniforms;
     su.u_sceneTexture.value = this.sceneRenderTarget.texture;
@@ -2429,25 +2642,38 @@ class Postprocessing {
 
     this.onBeforeSceneRendered.dispatch();
 
-    if (activeEffects.length > 0) {
-      fboHelper.renderer.setClearColor(properties.bgColorHex, 1);
+    if (activeCount > 0) {
+      if (this._cachedClearColorHex !== properties.bgColorHex) {
+        this._cachedClearColorHex = properties.bgColorHex;
+        this._clearColor.setStyle(properties.bgColorHex);
+      }
+      fboHelper.renderer.setClearColor(this._clearColor, 1);
       fboHelper.renderer.setRenderTarget(this.sceneRenderTarget);
       fboHelper.renderer.render(scene, camera);
-      fboHelper.renderer.setRenderTarget(null);
 
-      fboHelper.copy(this.sceneRenderTarget.texture, this.fromRenderTarget);
+      if (this.useMSAA) {
+        fboHelper.copy(this.sceneRenderTarget.texture, this.fromRenderTarget, true);
+      } else {
+        // Zero-copy scene handoff: first effect reads sceneRenderTarget.texture and writes toRenderTarget
+        this.fromTexture = this.sceneRenderTarget.texture;
+        su.u_fromTexture.value = this.fromTexture;
+      }
       this.onAfterSceneRendered.dispatch(this.sceneRenderTarget);
 
       const savedColorState = fboHelper.getColorState();
       fboHelper.renderer.autoClear = false;
 
-      for (let i = 0, len = activeEffects.length; i < len; i++) {
-        const isLastToScreen = i === len - 1 && toScreen;
+      for (let i = 0; i < activeCount; i++) {
+        const isLastToScreen = i === activeCount - 1 && toScreen;
         activeEffects[i].render(this, isLastToScreen);
       }
 
+      if (!toScreen) {
+        fboHelper.renderer.setRenderTarget(null);
+      }
       fboHelper.setColorState(savedColorState);
     } else {
+      fboHelper.renderer.setRenderTarget(null);
       fboHelper.renderer.render(scene, camera);
       this.onAfterSceneRendered.dispatch();
     }
