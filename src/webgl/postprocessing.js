@@ -461,7 +461,7 @@ class Bokeh extends PostEffect {
     this._prevQuality = -1;
     this.useFloatTexture = false;
     this._prevUseFloatTexture = null;
-    this.useAdditionalBlur = true;
+    this.useAdditionalBlur = !browser.isMobile;
     this.rt1 = null;
     this.rt2 = null;
     this.rt3 = null;
@@ -490,8 +490,23 @@ class Bokeh extends PostEffect {
     );
     super.init();
 
+    this.rt1 = fboHelper.createRenderTarget(
+      1,
+      1,
+      false,
+      this.useFloatTexture || postprocessing.useFloatTexture
+    );
     this.rt2 = fboHelper.createRenderTarget(1, 1, false, postprocessing.useFloatTexture);
-    this.rt3 = fboHelper.createRenderTarget(1, 1, false, postprocessing.useFloatTexture);
+    this.rt3 = this.useAdditionalBlur
+      ? fboHelper.createRenderTarget(1, 1, false, postprocessing.useFloatTexture)
+      : null;
+
+    const cocDefines = this.useFloatTexture ? { USE_FLOAT: 1 } : {};
+    const simDefines = this.useFloatTexture
+      ? { QUALITY: this.quality, USE_FLOAT: 1 }
+      : { QUALITY: this.quality };
+    this._prevUseFloatTexture = this.useFloatTexture;
+    this._prevQuality = this.quality;
 
     this.cocMaterial = fboHelper.createRawShaderMaterial({
       uniforms: {
@@ -506,7 +521,8 @@ class Bokeh extends PostEffect {
         u_cameraNear: this.sharedUniforms.u_cameraNear,
         u_cameraFar: this.sharedUniforms.u_cameraFar
       },
-      fragmentShader: BOKEH_COC_FRAG
+      fragmentShader: BOKEH_COC_FRAG,
+      defines: cocDefines
     });
 
     this.simMaterial = fboHelper.createRawShaderMaterial({
@@ -517,16 +533,18 @@ class Bokeh extends PostEffect {
         u_maxCoC: this.sharedUniforms.u_maxCoC
       },
       fragmentShader: BOKEH_SIM_FRAG,
-      defines: { QUALITY: this.quality }
+      defines: simDefines
     });
 
-    this.blurMaterial = fboHelper.createRawShaderMaterial({
-      uniforms: {
-        u_bokehTexture: { value: null },
-        u_bokehTexelSize: this.sharedUniforms.u_halfTexelSize
-      },
-      fragmentShader: BOKEH_BLUR_FRAG
-    });
+    this.blurMaterial = this.useAdditionalBlur
+      ? fboHelper.createRawShaderMaterial({
+          uniforms: {
+            u_bokehTexture: { value: null },
+            u_bokehTexelSize: this.sharedUniforms.u_halfTexelSize
+          },
+          fragmentShader: BOKEH_BLUR_FRAG
+        })
+      : null;
 
     this.material = fboHelper.createRawShaderMaterial({
       uniforms: {
@@ -586,7 +604,7 @@ class Bokeh extends PostEffect {
     if (this.rt2.width !== halfW || this.rt2.height !== halfH) {
       if (this.rt1) this.rt1.setSize(halfW, halfH);
       this.rt2.setSize(halfW, halfH);
-      this.rt3.setSize(halfW, halfH);
+      if (this.rt3) this.rt3.setSize(halfW, halfH);
       this.sharedUniforms.u_halfTexelSize.value.set(1 / halfW, 1 / halfH);
     }
 
@@ -627,12 +645,13 @@ class Bokeh extends PostEffect {
     this.simMaterial.uniforms.u_cocTexture.value = this.rt1.texture;
     fboHelper.render(this.simMaterial, this.rt2, true);
 
-    if (this.useAdditionalBlur) {
+    const runAdditionalBlur = Boolean(this.useAdditionalBlur && this.blurMaterial && this.rt3);
+    if (runAdditionalBlur) {
       this.blurMaterial.uniforms.u_bokehTexture.value = this.rt2.texture;
       fboHelper.render(this.blurMaterial, this.rt3, true);
     }
 
-    this.material.uniforms.u_blurTexture.value = this.useAdditionalBlur
+    this.material.uniforms.u_blurTexture.value = runAdditionalBlur
       ? this.rt3.texture
       : this.rt2.texture;
 
@@ -778,7 +797,7 @@ void main() {
 class Bloom extends PostEffect {
   constructor() {
     super();
-    this.ITERATION = 5;
+    this.ITERATION = browser.isMobile ? 4 : 5;
     this.USE_HD = true;
     this.amount = 1;
     this.radius = 0;
@@ -820,6 +839,8 @@ class Bloom extends PostEffect {
     const rtType = this.USE_HD ? HalfFloatType : false;
     this.highPassRenderTarget = fboHelper.createRenderTarget(1, 1, !this.USE_HD, rtType);
 
+    const initialUseHalo = this.haloStrength > 0.0005;
+    this._prevUseHalo = initialUseHalo;
     this.highPassMaterial = fboHelper.createRawShaderMaterial({
       uniforms: {
         u_texture: { value: null },
@@ -838,7 +859,8 @@ class Bloom extends PostEffect {
         u_texelSize: { value: new Vector2(1, 1) },
         u_aspect: { value: new Vector2(1, 1) }
       },
-      fragmentShader: BLOOM_HIGHPASS_FRAG
+      fragmentShader: BLOOM_HIGHPASS_FRAG,
+      defines: initialUseHalo ? { USE_HALO: 1 } : {}
     });
 
     const gaussianPdf = (x, sigma) =>
@@ -1015,10 +1037,12 @@ class Bloom extends PostEffect {
       inputRT = this.renderTargetsVertical[i];
     }
 
+    // Compensate 4-mip pyramid energy on mobile (0.90x) so perceived bioluminescent glow matches 5-mip desktop
+    const energyScale = this.ITERATION === 4 ? 0.9 : 1.0;
     for (let i = 0; i < this.ITERATION; i++) {
       const levelRatio = (this.ITERATION - i) / this.ITERATION;
       this.material.uniforms.u_bloomWeights.value[i] =
-        (this.amount * (levelRatio + (1.2 - levelRatio * 2) * this.radius)) /
+        (this.amount * energyScale * (levelRatio + (1.2 - levelRatio * 2) * this.radius)) /
         (1 << (this.ITERATION - i - 1));
     }
 
@@ -1271,6 +1295,7 @@ const MOTION_PROBE_COORDS = new Float32Array([
 class CameraMotionBlur extends PostEffect {
   constructor() {
     super();
+    this.enabled = !browser.isMobile;
     this.needsSync = true;
     this.amount = 0.35;
     this._position = new Vector3();
@@ -2354,8 +2379,8 @@ class Postprocessing {
   addQueue() {
     if (this.useDepthTexture) {
       const bokeh = new Bokeh();
-      bokeh.init();
       bokeh.quality = browser.isMobile ? 0 : 1;
+      bokeh.init();
       this.bokeh = bokeh;
       this.queue.push(bokeh);
     }
@@ -2388,7 +2413,7 @@ class Postprocessing {
     this.screenPaintDistortion = spDistortion;
     this.queue.push(spDistortion);
 
-    if (this.useDepthTexture) {
+    if (this.useDepthTexture && !browser.isMobile) {
       const motionBlur = new CameraMotionBlur();
       motionBlur.init();
       this.cameraMotionBlur = motionBlur;
@@ -2411,6 +2436,38 @@ class Postprocessing {
     if (this.smaa && typeof this.smaa.updateTextures === 'function') {
       this.smaa.updateTextures();
     }
+  }
+
+  getCompileMaterials() {
+    const mats = [];
+    const seen = new Set();
+    const addMat = (mat) => {
+      if (mat && mat.isMaterial && !seen.has(mat)) {
+        seen.add(mat);
+        mats.push(mat);
+      }
+    };
+
+    for (let i = 0; i < this.queue.length; i++) {
+      const fx = this.queue[i];
+      if (!fx) continue;
+      addMat(fx.material);
+      addMat(fx.cocMaterial);
+      addMat(fx.simMaterial);
+      addMat(fx.blurMaterial);
+      addMat(fx.highPassMaterial);
+      if (Array.isArray(fx.blurMaterials)) {
+        for (let j = 0; j < fx.blurMaterials.length; j++) {
+          addMat(fx.blurMaterials[j]);
+        }
+      }
+      if (fx.fsr) {
+        addMat(fx.fsr._easuMaterial);
+        addMat(fx.fsr._rcasMaterial);
+      }
+    }
+
+    return mats;
   }
 
   syncProfile() {
@@ -2864,6 +2921,13 @@ class Visuals {
     scene2.preUpdate(dt);
     scene3.preUpdate(dt);
     postprocessing.syncProfile();
+
+    if (browser.isMobile) {
+      const joinActive =
+        DEFAULT_POST_PROFILE.screenPaintDistortionAmount > 0.001 ||
+        Boolean(postprocessing.final && postprocessing.final.joinHideRatio > 0.001);
+      screenPaint.setMobileActive(joinActive);
+    }
   }
 
   update(dt) {

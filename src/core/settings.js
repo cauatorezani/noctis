@@ -43,10 +43,10 @@ export const browser = {
 };
 
 const defaultDpr = Math.min(
-  isMobile ? 1.25 : 1.5,
+  isMobile ? 1.15 : 1.5,
   typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
 );
-const defaultMaxPixels = isMobile ? 1280 * 720 : 2240 * 1260;
+const defaultMaxPixels = isMobile ? 960 * 540 : 2240 * 1260;
 
 export const settings = {
   DPR: Math.min(2, Math.max(0.5, Number(queryValue('dpr', defaultDpr)) || defaultDpr)),

@@ -110,6 +110,7 @@ class ScreenPaint {
     this.drawEnabled = true;
     this.needsMouseDown = false;
     this.enabled = true;
+    this.mobileActive = false;
 
     // Exact Everswap ScreenPaint physical constants (useNoise = false -> laminar silky trail)
     this.minRadius = 0;
@@ -131,6 +132,7 @@ class ScreenPaint {
     this._gapTime = 0;
     this._idleTime = 0;
     this._isSleeping = true;
+    this._needsClear = true;
 
     this.sharedUniforms = {
       u_paintTexelSize: { value: new Vector2(1, 1) },
@@ -150,6 +152,12 @@ class ScreenPaint {
     this.sharedUniforms.u_lowPaintTexture.value = this._lowRenderTarget.texture;
     this.sharedUniforms.u_prevPaintTexture.value = this._prevPaintRenderTarget.texture;
     this.sharedUniforms.u_currPaintTexture.value = this._currPaintRenderTarget.texture;
+
+    const defines = {};
+    if (this.useNoise) {
+      defines.USE_NOISE = true;
+    }
+    this._prevUseNoise = this.useNoise;
 
     this._material = new RawShaderMaterial({
       uniforms: {
@@ -171,6 +179,7 @@ class ScreenPaint {
         },
         u_minDecay: { value: 0.004 }
       },
+      defines,
       vertexShader: fboHelper.vertexShader,
       fragmentShader: fboHelper.precisionPrefix + SCREEN_PAINT_FRAG,
       depthTest: false,
@@ -178,7 +187,9 @@ class ScreenPaint {
       blending: NoBlending
     });
 
-    this.clear();
+    properties.initCallFuncList.push(this._material);
+    // Defer initial WebGL clearColor draws until after Preloader shader compile phase
+    this._needsClear = true;
   }
 
   resize(width, height) {
@@ -197,6 +208,20 @@ class ScreenPaint {
       this._lowRenderTarget.setSize(lowW, lowH);
       this._lowBlurRenderTarget.setSize(lowW, lowH);
       this.sharedUniforms.u_paintTexelSize.value.set(1 / paintW, 1 / paintH);
+      if (properties.hasStarted) {
+        this.clear();
+      } else {
+        this._needsClear = true;
+      }
+    }
+  }
+
+  getCompileMaterials() {
+    return this._material ? [this._material] : [];
+  }
+
+  ensureCleared() {
+    if (this._needsClear) {
       this.clear();
     }
   }
@@ -218,10 +243,28 @@ class ScreenPaint {
     this._gapTime = 0;
     this._idleTime = 0;
     this._isSleeping = true;
+    this._needsClear = false;
+  }
+
+  setMobileActive(active) {
+    this.mobileActive = Boolean(active);
   }
 
   update(dt) {
     if (!this.enabled || !this._material || !this._currPaintRenderTarget) return;
+
+    if (this._needsClear) {
+      this.clear();
+    }
+
+    // On mobile, keep ScreenPaint in clean neutral idle-sleep outside HomeJoin
+    // so touch-scrolling in Hero/Scene1/Scene2 never wakes the 3 FBO passes
+    if (browser.isMobile && !this.mobileActive) {
+      if (!this._isSleeping) {
+        this.clear();
+      }
+      return;
+    }
 
     const canDraw =
       this.drawEnabled &&

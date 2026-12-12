@@ -2371,11 +2371,15 @@ const SCENE1_CLOUD_POSITIONS = [
   { x: 380, y: 290, z: -2850 }
 ];
 
+const SCENE1_MOBILE_CLOUD_INDICES = [0, 1, 2, 3, 5, 7, 8, 10, 11, 13, 14, 16, 17, 20];
+
 class Scene1Clouds {
   constructor() {
     this.container = new Object3D();
     this.isVisible = false;
-    this.INSTANCES_COUNT = SCENE1_CLOUD_POSITIONS.length;
+    this.INSTANCES_COUNT = browser.isMobile
+      ? SCENE1_MOBILE_CLOUD_INDICES.length
+      : SCENE1_CLOUD_POSITIONS.length;
     this.opacity = 0.25;
     this.textures = null;
     this.mesh = null;
@@ -2409,16 +2413,18 @@ class Scene1Clouds {
     const texIds = new Float32Array(this.INSTANCES_COUNT);
     const posArr = new Float32Array(this.INSTANCES_COUNT * 3);
     const rndArr = new Float32Array(this.INSTANCES_COUNT * 3);
+    const useMobileSubset = browser.isMobile;
 
     for (let i = 0; i < this.INSTANCES_COUNT; i++) {
-      texIds[i] = i % 3;
-      const p = SCENE1_CLOUD_POSITIONS[i];
+      const srcIdx = useMobileSubset ? SCENE1_MOBILE_CLOUD_INDICES[i] : i;
+      texIds[i] = srcIdx % 3;
+      const p = SCENE1_CLOUD_POSITIONS[srcIdx];
       posArr[i * 3] = p.x;
       posArr[i * 3 + 1] = p.y;
       posArr[i * 3 + 2] = p.z;
-      rndArr[i * 3] = Math.sin(i * 12.9898) * 0.85;
-      rndArr[i * 3 + 1] = Math.cos(i * 78.233) * 0.85;
-      rndArr[i * 3 + 2] = Math.sin(i * 43.123 + 1.1) * 0.85 + 0.15;
+      rndArr[i * 3] = Math.sin(srcIdx * 12.9898) * 0.85;
+      rndArr[i * 3 + 1] = Math.cos(srcIdx * 78.233) * 0.85;
+      rndArr[i * 3 + 2] = Math.sin(srcIdx * 43.123 + 1.1) * 0.85 + 0.15;
     }
 
     geom.setAttribute('a_instanceTextureId', new InstancedBufferAttribute(texIds, 1));
@@ -2477,11 +2483,11 @@ class Scene1Particles {
   constructor() {
     this.container = new Object3D();
     this.isVisible = false;
-    this.INSTANCES_COUNT = 320;
+    this.INSTANCES_COUNT = browser.isMobile ? 160 : 320;
     this.mesh = null;
     this.sharedUniforms = {
       u_color: { value: new Color('#64ffd6') },
-      u_alpha: { value: 0.22 }
+      u_alpha: { value: browser.isMobile ? 0.242 : 0.22 }
     };
   }
 
@@ -2537,7 +2543,7 @@ class Scene1Particles {
           {
             u_time: properties.sharedUniforms.u_time,
             u_resolution: properties.sharedUniforms.u_resolution,
-            u_scale: { value: 7.5 }
+            u_scale: { value: browser.isMobile ? 8.25 : 7.5 }
           },
           this.sharedUniforms
         ),

@@ -155,13 +155,13 @@ function generateProceduralBlueNoiseData(size) {
   const phi = 0.6180339887498949;
 
   // Matriz Interleaved Gradient Noise (Jimenez) combinada com deslocamento toroidal de Halton/R2
-  // e filtro high-pass 3x3 toroidal para espectro genuíno de Blue Noise (energia concentrada em alta frequência)
-  const rawChannels = [
-    new Float32Array(count),
-    new Float32Array(count),
-    new Float32Array(count),
-    new Float32Array(count)
-  ];
+  // e filtro high-pass 3x3 toroidal + equalização O(N) por bucket-counting sort em TypedArrays (0 Array JS)
+  const ch = new Float32Array(count);
+  const filtered = new Float32Array(count);
+  const BINS = 4096;
+  const binCounts = new Uint16Array(BINS);
+  const binIndices = new Uint16Array(count);
+  const rankToByte = 256 / count;
 
   const seeds = [
     [0.06711056, 0.00583715, 52.9829189, 0.0],
@@ -171,24 +171,32 @@ function generateProceduralBlueNoiseData(size) {
   ];
 
   for (let c = 0; c < 4; c++) {
-    const [sx, sy, sm, phase] = seeds[c];
-    const ch = rawChannels[c];
+    const sx = seeds[c][0];
+    const sy = seeds[c][1];
+    const sm = seeds[c][2];
+    const phase = seeds[c][3];
+    const cOffX = c * 17;
+    const cOffY = c * 29;
+
     for (let y = 0; y < size; y++) {
+      const yRow = y * size;
+      const syTerm = sy * (y + cOffY);
+      const y3 = y * 3;
       for (let x = 0; x < size; x++) {
-        const idx = y * size + x;
-        const ign = ((sm * (((sx * (x + c * 17) + sy * (y + c * 29)) % 1 + 1) % 1)) % 1 + 1) % 1;
-        const r2 = (0.5 + a1 * (x + y * 3) + a2 * (y + x * 5) + phase) % 1;
-        ch[idx] = (ign * 0.65 + r2 * 0.35 + phase) % 1;
+        const ignRaw = sx * (x + cOffX) + syTerm;
+        const ignFrac = ignRaw - Math.floor(ignRaw);
+        const ignProd = sm * ignFrac;
+        const ign = ignProd - Math.floor(ignProd);
+        const r2Raw = 0.5 + a1 * (x + y3) + a2 * (y + x * 5) + phase;
+        const r2 = r2Raw - Math.floor(r2Raw);
+        const mixed = ign * 0.65 + r2 * 0.35 + phase;
+        ch[yRow + x] = mixed - Math.floor(mixed);
       }
     }
-  }
 
-  // Realce espectral Blue Noise (subtração da média local toroidal + equalização uniforme por ranking)
-  const filtered = new Float32Array(count);
-  const indices = new Uint32Array(count);
-
-  for (let c = 0; c < 4; c++) {
-    const ch = rawChannels[c];
+    // Realce espectral Blue Noise (subtração da média local toroidal) + min/max para bucket sort O(N)
+    let minVal = Infinity;
+    let maxVal = -Infinity;
     for (let y = 0; y < size; y++) {
       const ym1 = ((y - 1 + size) % size) * size;
       const y0 = y * size;
@@ -199,18 +207,36 @@ function generateProceduralBlueNoiseData(size) {
         const neighbors =
           (ch[ym1 + xm1] + ch[ym1 + x] * 2 + ch[ym1 + xp1] +
            ch[y0 + xm1] * 2 + ch[y0 + xp1] * 2 +
-           ch[yp1 + xm1] + ch[yp1 + x] * 2 + ch[yp1 + xp1]) / 12.0;
-        filtered[y0 + x] = ch[y0 + x] - neighbors * 0.45;
-        indices[y0 + x] = y0 + x;
+           ch[yp1 + xm1] + ch[yp1 + x] * 2 + ch[yp1 + xp1]) * 0.08333333333333333;
+        const val = ch[y0 + x] - neighbors * 0.45;
+        filtered[y0 + x] = val;
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
       }
     }
 
-    // Equalização de histograma exata [0..255] garantindo distribuição uniforme impecável
-    const sorted = Array.from(indices);
-    sorted.sort((ia, ib) => filtered[ia] - filtered[ib]);
-    for (let rank = 0; rank < count; rank++) {
-      const pixelIndex = sorted[rank];
-      data[pixelIndex * 4 + c] = Math.min(255, Math.floor((rank / count) * 256));
+    // Equalização de histograma exata [0..255] via bucket-counting sort determinístico (zero GC)
+    binCounts.fill(0);
+    const invSpan = maxVal > minVal ? (BINS - 1) / (maxVal - minVal) : 0;
+    for (let i = 0; i < count; i++) {
+      let b = ((filtered[i] - minVal) * invSpan) | 0;
+      if (b < 0) b = 0;
+      else if (b >= BINS) b = BINS - 1;
+      binIndices[i] = b;
+      binCounts[b]++;
+    }
+
+    let acc = 0;
+    for (let b = 0; b < BINS; b++) {
+      const cnt = binCounts[b];
+      binCounts[b] = acc;
+      acc += cnt;
+    }
+
+    for (let i = 0; i < count; i++) {
+      const rank = binCounts[binIndices[i]]++;
+      const byteVal = (rank * rankToByte) | 0;
+      data[i * 4 + c] = byteVal > 255 ? 255 : byteVal;
     }
   }
 

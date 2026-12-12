@@ -127,6 +127,7 @@ class Scene3Clouds {
     geom.setAttribute('a_instanceTextureId', new InstancedBufferAttribute(texIds, 1));
     geom.setAttribute('a_instancePos', new InstancedBufferAttribute(positions, 3));
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rands, 3));
+    geom.instanceCount = count;
 
     const cloudScale = browser.isMobile ? 300 : 500;
     geom.boundingSphere = computeInstancedBoundingSphere(positions, count, cloudScale * 0.8 + 80);
@@ -164,18 +165,18 @@ class Scene3Clouds {
 }
 
 // ============================================================================
-// Scene 3 — 384 Bioluminescent Lake Fireflies (#7affd4) across Foreground & Mirror Lake
+// Scene 3 — Bioluminescent Lake Fireflies (#7affd4) across Foreground & Mirror Lake
 // ============================================================================
 class Scene3Particles {
   constructor() {
     this.container = new Object3D();
     this.isVisible = false;
-    this.INSTANCES_COUNT = browser.isMobile ? 240 : 384;
+    this.INSTANCES_COUNT = browser.isMobile ? 160 : 384;
     this.mesh = null;
 
     this.sharedUniforms = {
       u_color: { value: new Color('#7affd4') },
-      u_alpha: { value: 0.34 }
+      u_alpha: { value: browser.isMobile ? 0.374 : 0.34 }
     };
   }
 
@@ -215,6 +216,7 @@ class Scene3Particles {
 
     geom.setAttribute('a_instancePos', new InstancedBufferAttribute(positions, 3));
     geom.setAttribute('a_instanceRands', new InstancedBufferAttribute(rands, 3));
+    geom.instanceCount = count;
     geom.boundingSphere = computeInstancedBoundingSphere(positions, count, 48);
 
     this.mesh = new Mesh(
@@ -225,7 +227,7 @@ class Scene3Particles {
         uniforms: {
           u_time: properties.sharedUniforms.u_time,
           u_resolution: properties.sharedUniforms.u_resolution,
-          u_scale: { value: 8.2 },
+          u_scale: { value: browser.isMobile ? 9.0 : 8.2 },
           ...this.sharedUniforms
         },
         transparent: true,
@@ -261,6 +263,7 @@ class Scene3 {
     this.container.visible = false;
     this.activeRatio = 0;
     this.joinRatio = 0;
+    this._wasVisible = false;
     this.meshes = [];
     this.skyDome = null;
     this.waterMesh = null;
@@ -296,7 +299,7 @@ class Scene3 {
 
     // 1. Nocturnal Starry SkyDome (3800m radius covering extended foreground pure-water basin z = +1180)
     this.skyDome = new Mesh(
-      new SphereGeometry(3800, 28, 18),
+      new SphereGeometry(3800, browser.isMobile ? 20 : 28, browser.isMobile ? 14 : 18),
       new ShaderMaterial({
         vertexShader: NIGHT_SKY_VERT,
         fragmentShader: NIGHT_SKY_FRAG,
@@ -314,7 +317,7 @@ class Scene3 {
     this.container.add(this.skyDome);
     properties.initCallFuncList.push(this.skyDome);
 
-    // 2. SC_03_WATER — Mirror Lake at y = -35 with 4D Simplex UV ripple * v_mask^3 & Fresnel Selective Bloom
+    // 2. SC_03_WATER — Mirror Lake at y = -35 with 3D Simplex UV ripple * v_mask^3 & Fresnel Selective Bloom
     this.waterMesh = new Mesh(
       assets.waterGeometry,
       new ShaderMaterial({
@@ -373,8 +376,20 @@ class Scene3 {
 
   update(dt) {
     const isVisible = this.activeRatio > 0;
-    this.container.visible = isVisible;
-    if (!isVisible) return;
+    if (!isVisible) {
+      if (this._wasVisible) {
+        this._wasVisible = false;
+        this.container.visible = false;
+        scene3Clouds.isVisible = false;
+        scene3Clouds.update(dt);
+        scene3Particles.isVisible = false;
+        scene3Particles.update(dt);
+      }
+      return;
+    }
+
+    this._wasVisible = true;
+    this.container.visible = true;
 
     scene3Clouds.isVisible = true;
     scene3Clouds.update(dt);

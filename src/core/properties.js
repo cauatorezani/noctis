@@ -57,9 +57,12 @@ class ProceduralLoader {
   }
 
   add(url, opts = {}) {
+    const weight = Number.isFinite(opts.weight) && opts.weight > 0 ? opts.weight : 1;
     const item = {
       url,
       opts,
+      weight,
+      progress: 0,
       content: opts.content || null,
       isLoaded: false
     };
@@ -76,32 +79,65 @@ class ProceduralLoader {
       return;
     }
 
-    let completed = 0;
     const total = this.items.length;
-    const step = () => {
-      completed++;
-      const ratio = Math.min(1, completed / total);
-      if (typeof onProgress === 'function') {
-        onProgress(ratio);
+    let totalWeight = 0;
+    for (let i = 0; i < total; i++) {
+      this.items[i].progress = this.items[i].isLoaded ? 1 : 0;
+      totalWeight += this.items[i].weight;
+    }
+    const invTotalWeight = 1 / (totalWeight || 1);
+
+    let completed = 0;
+    let lastEmitted = -1;
+
+    const emitProgress = (force = false) => {
+      if (typeof onProgress !== 'function') return;
+      let weightedSum = 0;
+      for (let i = 0; i < total; i++) {
+        weightedSum += this.items[i].weight * this.items[i].progress;
       }
-      if (completed >= total) {
-        this.isLoaded = true;
+      const ratio = completed >= total ? 1 : Math.min(1, Math.max(0, weightedSum * invTotalWeight));
+      if (force || ratio >= 1 || ratio - lastEmitted >= 0.002) {
+        lastEmitted = ratio;
+        onProgress(ratio);
       }
     };
 
     for (let i = 0; i < total; i++) {
       const item = this.items[i];
-      if (typeof item.opts.loadFunc === 'function') {
-        item.opts.loadFunc(item.url, (res) => {
-          item.content = res;
-          item.isLoaded = true;
-          if (typeof item.opts.onLoad === 'function') item.opts.onLoad(res);
-          step();
-        });
-      } else {
+
+      const onSubProgress = (subRatio) => {
+        if (item.isLoaded) return;
+        const clamped = Number.isFinite(subRatio)
+          ? (subRatio < 0 ? 0 : subRatio > 0.995 ? 0.995 : subRatio)
+          : 0;
+        if (clamped > item.progress) {
+          item.progress = clamped;
+          emitProgress(false);
+        }
+      };
+
+      const onDone = (res) => {
+        if (item.isLoaded) return;
+        item.content = res;
         item.isLoaded = true;
-        if (typeof item.opts.onLoad === 'function') item.opts.onLoad(item.content);
-        step();
+        item.progress = 1;
+        completed++;
+        if (typeof item.opts.onLoad === 'function') {
+          item.opts.onLoad(res);
+        }
+        if (completed >= total) {
+          this.isLoaded = true;
+          emitProgress(true);
+        } else {
+          emitProgress(false);
+        }
+      };
+
+      if (typeof item.opts.loadFunc === 'function') {
+        item.opts.loadFunc(item.url, onDone, onSubProgress);
+      } else {
+        onDone(item.content);
       }
     }
   }

@@ -166,6 +166,8 @@ svg {
   z-index: 20;
   pointer-events: auto;
   overflow: hidden;
+  contain: strict;
+  isolation: isolate;
 }
 
 #preloader-canvas {
@@ -174,6 +176,7 @@ svg {
   width: 100%;
   height: 100%;
   display: block;
+  contain: strict;
 }
 
 #preloader-logo {
@@ -182,22 +185,37 @@ svg {
   top: 50%;
   width: clamp(128px, 15vw, 184px);
   height: clamp(128px, 15vw, 184px);
-  transform: translate(-50%, -50%) scale(0.45);
+  transform: translate3d(-50%, -50%, 0) scale(0.45);
   color: var(--text-primary);
   pointer-events: none;
+  contain: layout style;
   will-change: transform, opacity;
 }
 
+#preloader-logo::before {
+  content: '';
+  position: absolute;
+  inset: -14%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(139, 233, 253, 0.2) 0%,
+    rgba(165, 148, 255, 0.08) 42%,
+    transparent 72%
+  );
+  pointer-events: none;
+}
+
 #preloader-logo svg {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 0 22px rgba(139, 233, 253, 0.25));
 }
 
 #preloader-logo path,
 #preloader-logo rect {
   opacity: 0;
-  will-change: opacity;
 }
 
 #preloader-percent {
@@ -213,7 +231,8 @@ svg {
   color: var(--accent-cyan);
   text-shadow: 0 0 16px rgba(139, 233, 253, 0.45);
   pointer-events: none;
-  will-change: transform, opacity;
+  contain: layout style;
+  will-change: opacity, transform;
 }
 
 /* ==========================================================================
@@ -1522,12 +1541,91 @@ svg {
     border-radius: 1.25rem;
     background: linear-gradient(
       135deg,
-      rgba(255, 255, 255, 0.10) 0%,
-      rgba(255, 255, 255, 0.04) 100%
+      rgba(14, 24, 48, 0.52) 0%,
+      rgba(8, 15, 34, 0.38) 100%
     );
     border: 1px solid rgba(255, 255, 255, 0.18);
-    backdrop-filter: blur(12px) saturate(135%);
-    -webkit-backdrop-filter: blur(12px) saturate(135%);
+    backdrop-filter: blur(8px) saturate(128%);
+    -webkit-backdrop-filter: blur(8px) saturate(128%);
+  }
+
+  /* Glass leve no compositor mobile (blur 6px–8px com fundo noturno refinado) */
+  .header-cta,
+  .button {
+    background: linear-gradient(
+      135deg,
+      rgba(16, 26, 52, 0.56) 0%,
+      rgba(10, 18, 38, 0.42) 100%
+    );
+    backdrop-filter: blur(8px) saturate(128%);
+    -webkit-backdrop-filter: blur(8px) saturate(128%);
+  }
+
+  .button--ghost {
+    background: rgba(12, 20, 42, 0.46);
+  }
+
+  .header-cta.tooltip-enabled::after {
+    background: rgba(10, 16, 30, 0.88);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  #navbar li.is-active::before,
+  #navbar li:hover::before {
+    background: rgba(20, 32, 60, 0.48);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  .scroll-cue__diamond::before {
+    background: linear-gradient(135deg, rgba(18, 28, 56, 0.48), rgba(10, 18, 38, 0.3));
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  #home-everblade__logo:not(.is-glass-off) > div::before {
+    background: linear-gradient(
+      135deg,
+      rgba(22, 36, 68, 0.42) 0%,
+      rgba(12, 24, 52, 0.26) 52%,
+      rgba(20, 34, 66, 0.34) 100%
+    );
+    backdrop-filter: blur(8px) saturate(130%) brightness(1.08);
+    -webkit-backdrop-filter: blur(8px) saturate(130%) brightness(1.08);
+  }
+
+  #home-evernet__logo:not(.is-glass-off)::before,
+  #home-relayers .logo:not(.is-glass-off)::before {
+    background: linear-gradient(
+      135deg,
+      rgba(22, 36, 68, 0.42) 0%,
+      rgba(12, 24, 52, 0.24) 48%,
+      rgba(18, 32, 62, 0.32) 100%
+    );
+    backdrop-filter: blur(8px) saturate(128%) brightness(1.04);
+    -webkit-backdrop-filter: blur(8px) saturate(128%) brightness(1.04);
+  }
+
+  #home-everyone .kicker {
+    background: linear-gradient(
+      135deg,
+      rgba(16, 28, 56, 0.52) 0%,
+      rgba(10, 18, 38, 0.36) 100%
+    );
+    backdrop-filter: blur(8px) saturate(128%);
+    -webkit-backdrop-filter: blur(8px) saturate(128%);
+  }
+
+  #home-everyone .icon-wrapper:not(.is-glass-off)::before {
+    background: linear-gradient(
+      135deg,
+      rgba(20, 32, 62, 0.44) 0%,
+      rgba(12, 22, 46, 0.28) 48%,
+      rgba(18, 30, 58, 0.34) 100%
+    );
+    backdrop-filter: blur(6px) saturate(128%);
+    -webkit-backdrop-filter: blur(6px) saturate(128%);
   }
 
   #home-relayers .description {
@@ -1538,4 +1636,86 @@ svg {
     right: 0.55rem;
     height: 18vh;
   }
+}
+
+/* ==========================================================================
+   Compositor Mobile Leve via Classe Raiz (tablets/mobile em landscape)
+   ========================================================================== */
+
+html.is-mobile .header-cta,
+html.is-mobile .button {
+  background: linear-gradient(
+    135deg,
+    rgba(16, 26, 52, 0.56) 0%,
+    rgba(10, 18, 38, 0.42) 100%
+  );
+  backdrop-filter: blur(8px) saturate(128%);
+  -webkit-backdrop-filter: blur(8px) saturate(128%);
+}
+
+html.is-mobile .button--ghost {
+  background: rgba(12, 20, 42, 0.46);
+}
+
+html.is-mobile .header-cta.tooltip-enabled::after,
+html.is-mobile #navbar li:hover .navbar__label {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+html.is-mobile #navbar li.is-active::before,
+html.is-mobile #navbar li:hover::before {
+  background: rgba(20, 32, 60, 0.48);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+html.is-mobile .scroll-cue__diamond::before {
+  background: linear-gradient(135deg, rgba(18, 28, 56, 0.48), rgba(10, 18, 38, 0.3));
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+html.is-mobile #home-everblade__logo:not(.is-glass-off) > div::before {
+  background: linear-gradient(
+    135deg,
+    rgba(22, 36, 68, 0.42) 0%,
+    rgba(12, 24, 52, 0.26) 52%,
+    rgba(20, 34, 66, 0.34) 100%
+  );
+  backdrop-filter: blur(8px) saturate(130%) brightness(1.08);
+  -webkit-backdrop-filter: blur(8px) saturate(130%) brightness(1.08);
+}
+
+html.is-mobile #home-evernet__logo:not(.is-glass-off)::before,
+html.is-mobile #home-relayers .logo:not(.is-glass-off)::before {
+  background: linear-gradient(
+    135deg,
+    rgba(22, 36, 68, 0.42) 0%,
+    rgba(12, 24, 52, 0.24) 48%,
+    rgba(18, 32, 62, 0.32) 100%
+  );
+  backdrop-filter: blur(8px) saturate(128%) brightness(1.04);
+  -webkit-backdrop-filter: blur(8px) saturate(128%) brightness(1.04);
+}
+
+html.is-mobile #home-everyone .kicker {
+  background: linear-gradient(
+    135deg,
+    rgba(16, 28, 56, 0.52) 0%,
+    rgba(10, 18, 38, 0.36) 100%
+  );
+  backdrop-filter: blur(8px) saturate(128%);
+  -webkit-backdrop-filter: blur(8px) saturate(128%);
+}
+
+html.is-mobile #home-everyone .icon-wrapper:not(.is-glass-off)::before {
+  background: linear-gradient(
+    135deg,
+    rgba(20, 32, 62, 0.44) 0%,
+    rgba(12, 22, 46, 0.28) 48%,
+    rgba(18, 30, 58, 0.34) 100%
+  );
+  backdrop-filter: blur(6px) saturate(128%);
+  -webkit-backdrop-filter: blur(6px) saturate(128%);
 }
